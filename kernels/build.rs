@@ -1,0 +1,99 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// The text of a kernel file under names of its own. Each file stands alone: it exports
+/// `supi_bind`, and it names its labels, kernels, and macros without regard to the others. A
+/// build that optimizes the whole program as one hands all of them to the assembler as one text,
+/// so the file's tag goes into its labels and symbols, and its macros are dropped where it ends.
+/// The file begins on a cache line, so that its layout does not depend on the file before it.
+fn with_own_names(text: &str, tag: &str) -> String {
+    let mut own = String::from(".text\n.p2align 6\n");
+    own.push_str(
+        &text
+            .replace(".L", &format!(".L{tag}_"))
+            .replace("supi_", &format!("supi_{tag}_")),
+    );
+    for line in text.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix(".macro ") {
+            let name = rest.split_whitespace().next().unwrap();
+            own.push_str(&format!(".purgem {name}\n"));
+        }
+    }
+    own
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let opt_level = env::var("OPT_LEVEL").unwrap_or_default();
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    // The kernel files of the target architecture, the one that asks most of the processor
+    // first. All of them go into the program, and the first that the processor can run serves it.
+    let asm_names = match target_arch.as_str() {
+        "x86_64" => vec!["gr.s".to_string(), "x86-64-v4.s".to_string()],
+        other => vec![format!("{other}.s")],
+    };
+    println!("cargo:rerun-if-changed=lib.rs");
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let mut build_id: u64 = 0xcbf2_9ce4_8422_2325;
+    build_id = fnv1a_update(build_id, target_arch.as_bytes());
+    build_id = fnv1a_update(build_id, &[0xFF]);
+    build_id = fnv1a_update(build_id, target_os.as_bytes());
+    build_id = fnv1a_update(build_id, &[0xFF]);
+    build_id = fnv1a_update(build_id, profile.as_bytes());
+    build_id = fnv1a_update(build_id, &[0xFF]);
+    build_id = fnv1a_update(build_id, opt_level.as_bytes());
+    for p in ["build.rs", "lib.rs", "Cargo.toml"] {
+        if let Ok(bytes) = fs::read(manifest_dir.join(p)) {
+            build_id = fnv1a_update(build_id, &[0xFE]);
+            build_id = fnv1a_update(build_id, &bytes);
+        }
+    }
+
+    let supi_os: u32 = match target_os.as_str() {
+        "linux" => 0,
+        "windows" => 1,
+        "macos" => 2,
+        _ => 255,
+    };
+
+    let mut glue = format!("pub const SUPI_BUILD_ID: u64 = {build_id:#018x};\n");
+    let mut entries = String::new();
+    for name in &asm_names {
+        println!("cargo:rerun-if-changed={name}");
+        let path = manifest_dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let tag = name
+            .trim_end_matches(".s")
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let file_id = fnv1a_update(fnv1a_update(build_id, &[0xFE]), text.as_bytes());
+        fs::write(out_dir.join(name), with_own_names(&text, &tag)).unwrap();
+        glue.push_str(&format!(
+            "std::arch::global_asm!(\n    \".set SUPI_OS, {supi_os}\",\n    include_str!(\"{name}\"),\n    options(raw),\n);\nunsafe extern \"C\" {{\n    fn supi_{tag}_bind(table: *mut usize, abi: u64);\n}}\n"
+        ));
+        entries.push_str(&format!(
+            "    KernelFile {{ name: \"{name}\", build_id: {file_id:#018x}, bind: supi_{tag}_bind }},\n"
+        ));
+    }
+    glue.push_str(&format!(
+        "pub static KERNEL_FILES: &[KernelFile] = &[\n{entries}];\n"
+    ));
+
+    fs::write(out_dir.join("glue.rs"), glue).unwrap();
+}
