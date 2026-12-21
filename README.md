@@ -79,7 +79,7 @@ Across `10⁶`–`5 × 10⁹` digits, start-to-end speedup reaches **≥ 1.37×*
 cargo test --release
 ```
 
-The test suite comprises **164 tests on Windows** and **159 on Linux** across four gates (kernel & digit correctness, scale/memory/fault-ladder verification, crash-safe checkpoint/resume, and deterministic performance/scale-invariance accounting), plus 16 ignored timing/build-profile tests. All platforms build in `--release` with zero warnings.
+The test suite comprises **165 tests on Windows** and **160 on Linux** across four gates (kernel & digit correctness, scale/memory/fault-ladder verification, crash-safe checkpoint/resume, and deterministic performance/scale-invariance accounting), plus 16 ignored timing/build-profile tests. All platforms build in `--release` with zero warnings.
 
 Full architecture, math, error-correction model, and analytical server projections are documented in [DESIGN.md](DESIGN.md).
 

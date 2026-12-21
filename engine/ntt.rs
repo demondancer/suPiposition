@@ -3183,7 +3183,7 @@ fn nz_elems_1d(in_limbs: usize, coeff_bits: u32, n: usize) -> usize {
 }
 
 #[inline]
-fn tile_nz_elems(
+fn tile_nz_rows(
     in_limbs: usize,
     coeff_bits: u32,
     rows: usize,
@@ -3198,8 +3198,21 @@ fn tile_nz_elems(
         return 0;
     }
     let row_step_bits = (cols as u64) * b;
-    let nz_rows = (((total_bits - 1 - first_bit) / row_step_bits) as usize + 1).min(rows);
-    (nz_rows * tile_cols).next_multiple_of(32).min(rows * tile_cols)
+    (((total_bits - 1 - first_bit) / row_step_bits) as usize + 1).min(rows)
+}
+
+#[inline]
+fn tile_nz_elems(
+    in_limbs: usize,
+    coeff_bits: u32,
+    rows: usize,
+    cols: usize,
+    col_start: usize,
+    tile_cols: usize,
+) -> usize {
+    (tile_nz_rows(in_limbs, coeff_bits, rows, cols, col_start, tile_cols) * tile_cols)
+        .next_multiple_of(32)
+        .min(rows * tile_cols)
 }
 
 /// Source of unsigned 64-bit limbs for `ntt_forward_source`: either a contiguous RAM slice or a
@@ -5061,7 +5074,14 @@ fn ntt_forward_out_of_core(
                                 let (parked, start_limb, _, telemetry) =
                                     src.as_store_slice().unwrap();
                                 let cb = spec.coeff_bits as usize;
-                                let nz_rows = nz.div_ceil(eff_tc).min(rows);
+                                let nz_rows = tile_nz_rows(
+                                    in_len,
+                                    spec.coeff_bits,
+                                    rows,
+                                    cols,
+                                    col_start,
+                                    eff_tc,
+                                );
                                 if let Some(win) = win_ref {
                                     for r in 0..nz_rows {
                                         let (w_start, w_off, w_len) = win.row_meta[r];
@@ -15846,14 +15866,15 @@ fn sweep1_columns_of_planes(
             for sub in 0..group_tiles {
                 let ct = grp_loc * group_tiles + sub;
                 let col_start = ct * tile_cols;
-                let nz = tile_nz_elems(eff_in_len, spec.coeff_bits, rows, cols, col_start, tile_cols);
+                let nz_rows =
+                    tile_nz_rows(eff_in_len, spec.coeff_bits, rows, cols, col_start, tile_cols);
                 let col_byte_off = if pack_sw1 {
                     (col_start / 8) * 50
                 } else {
                     col_start * 8
                 };
                 sched.let_first_things_in();
-                if nz == 0 {
+                if nz_rows == 0 {
                     sc.tile[..tile_elems].fill(0.0);
                     unsafe {
                         (kernels.active.scatter)(
@@ -15864,7 +15885,6 @@ fn sweep1_columns_of_planes(
                     }
                     continue;
                 }
-                let nz_rows = nz.div_ceil(tile_cols).min(rows);
                 let mcfg_gather = MoveCfg {
                     rows: nz_rows as u64,
                     cols: tile_cols as u64,
@@ -27478,6 +27498,295 @@ mod ooc_multi_sweep_tests {
                 refused += 1;
             }
             assert!(refused > 30, "only {refused} transfers");
+        }
+    }
+
+    /// `sweep1_columns_of_planes` must never gather unreached rows from recycled transient planes
+    /// when `tile_cols < 32` (such as `tile_cols = 16` at `n >= 2^28`) and a tile's nonzero row
+    /// count is odd (where `tile_nz_elems` rounds up to a multiple of 32 elements).
+    #[test]
+    fn sweep1_columns_reads_only_written_rows_on_dirty_planes() {
+        use crate::limb::{add_limbs, mul_limbs_karatsuba, shl_limbs};
+        let kernels = Kernels::reference_only();
+        let prof =
+            Profile::synthetic(4, 4, 32 * 1024, 256 * 1024, 2 << 20, 32 << 20, &[], &[]);
+        let sched = Scheduler::new(&Shares::from_profile(&prof), None);
+        let telemetry = Telemetry::default();
+        let member: Arc<dyn ExtentMember> =
+            Arc::new(TestMember::new("dirty-planes", MemberKind::Ssd, 32 << 20));
+        let store = Store::new(crate::store::form_stripes(vec![(member, 4.0e9)], 512));
+        let cache = NttTableCache::default();
+
+        let park = |limbs: &[u64]| {
+            let mut w =
+                StreamingProductWriter::new_with_allocation(&store, limbs.len(), 64 * 1024).unwrap();
+            w.push_slice_par(limbs, &kernels, &sched, 2).unwrap();
+            let sp = w.finish(&kernels).unwrap();
+            let w0 = crate::check::whole_value_w0(sp.w0, false, 0);
+            crate::mul::ParkedBigNum::from_stored_product(&store, sp, false, 0, w0)
+        };
+        let unpark = |sp: StoredProductLimbs| {
+            let n = sp.limb_len;
+            let w0 = sp.w0;
+            let pb = crate::mul::ParkedBigNum::from_stored_product(&store, sp, false, 0, w0);
+            let mut out = vec![0u64; n];
+            if n > 0 {
+                pb.read_limb_range_par(0, &mut out, &kernels, &sched, 2, &telemetry).unwrap();
+            }
+            trim_limbs(&mut out);
+            out
+        };
+
+        // Pick lengths so `coeffs / cols` is odd on some tiles and even on others with `cols=256`,
+        // `coeff_bits=32` (128 limbs per row): e.g. 920 limbs = 7 full rows + 24 limbs in row 7.
+        let a = make_limbs(1001, 920);
+        let b = make_limbs(1002, 710);
+        let c = make_limbs(1003, 660);
+        let d = make_limbs(1004, 580);
+        let p_a = park(&a);
+        let p_b = park(&b);
+        let p_c = park(&c);
+        let p_d = park(&d);
+
+        for (packed, tile_cols) in [(false, 8usize), (false, 16), (true, 16)] {
+            let spec = NttSpec {
+                n: 8192,
+                rows: 32,
+                cols: 256,
+                tile_cols,
+                extra_sweeps: 0,
+                k_primes: 4,
+                coeff_bits: 32,
+                packed,
+                use_nt: false,
+                negacyclic: false,
+                wrap_cyclic: false,
+                out_of_core: false,
+                par_workers: 4,
+            };
+            // Poison cached transient planes with non-zero bytes, then return them to `cache`.
+            let row_bytes = spec.outer_row_bytes();
+            let mut dirty = cache.take_byte_bufs_transient_committed(
+                spec.k_primes + 4,
+                spec.rows * row_bytes,
+                &sched,
+                spec.par_workers,
+            );
+            for buf in &mut dirty {
+                unsafe {
+                    std::ptr::write_bytes(buf.as_mut_ptr(), 0x35, spec.rows * row_bytes);
+                }
+            }
+            cache.put_byte_bufs(dirty);
+
+            // 1. Direct Sweep 1 on explicitly dirty planes: `sweep1_source_into_ram_planes_shifted`
+            //    must match `sweep1_limbs_into_planes` byte-for-byte on every used byte of every plane.
+            {
+                let crt = cache.get_crt_ref(spec.min_two_adic(), spec.k_primes);
+                let col_tables = cache.get_twiddles_refs_par(
+                    &sched,
+                    spec.par_workers,
+                    &crt.primes_u64,
+                    spec.k_primes,
+                    spec.rows,
+                    false,
+                );
+                let psi_fwd: Vec<PsiParams> = (0..spec.k_primes)
+                    .map(|pi| {
+                        build_psi_params(
+                            crt.primes_u64[pi],
+                            col_tables[pi].g_root,
+                            spec.n,
+                            false,
+                            false,
+                        )
+                    })
+                    .collect();
+                let tw0 = cache.get_tile0_twiddles_par(
+                    &kernels,
+                    &sched,
+                    spec.par_workers,
+                    &crt.primes_u64,
+                    &col_tables,
+                    spec.k_primes,
+                    spec.n,
+                    spec.rows,
+                    tile_cols,
+                    false,
+                    false,
+                );
+                let mut ref_planes = cache.take_byte_bufs_transient_committed(
+                    spec.k_primes,
+                    spec.rows * row_bytes,
+                    &sched,
+                    spec.par_workers,
+                );
+                let mut test_planes = cache.take_byte_bufs_transient_committed(
+                    spec.k_primes,
+                    spec.rows * row_bytes,
+                    &sched,
+                    spec.par_workers,
+                );
+                for buf in ref_planes.iter_mut().chain(test_planes.iter_mut()) {
+                    unsafe {
+                        std::ptr::write_bytes(buf.as_mut_ptr(), 0x5A, spec.rows * row_bytes);
+                    }
+                }
+                let ref_pairs: Vec<(usize, usize)> = ref_planes
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(pi, b)| (pi, b.as_mut_ptr() as usize))
+                    .collect();
+                let test_pairs: Vec<(usize, usize)> = test_planes
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(pi, b)| (pi, b.as_mut_ptr() as usize))
+                    .collect();
+                let q2_sh = 73u64;
+                let a_sh = shl_limbs(&a, q2_sh);
+                sweep1_limbs_into_planes(
+                    &kernels,
+                    &cache,
+                    &sched,
+                    &a_sh,
+                    &ref_pairs,
+                    &spec,
+                    crt,
+                    &col_tables,
+                    &psi_fwd,
+                    &tw0,
+                    tile_cols,
+                    row_bytes,
+                    packed,
+                    0,
+                );
+                sweep1_source_into_ram_planes_shifted(
+                    &kernels,
+                    &sched,
+                    CompactLimbSource::InStore { parked: &p_a, telemetry: &telemetry },
+                    q2_sh,
+                    &test_pairs,
+                    &spec,
+                    crt,
+                    &col_tables,
+                    &psi_fwd,
+                    &tw0,
+                    tile_cols,
+                    row_bytes,
+                    packed,
+                    0,
+                )
+                .unwrap();
+                let used = if packed { spec.cols / 8 * 50 } else { spec.cols * 8 };
+                for pi in 0..spec.k_primes {
+                    for r in 0..spec.rows {
+                        let ref_row = unsafe {
+                            std::slice::from_raw_parts(
+                                ref_planes[pi].as_ptr().add(r * row_bytes),
+                                used,
+                            )
+                        };
+                        let test_row = unsafe {
+                            std::slice::from_raw_parts(
+                                test_planes[pi].as_ptr().add(r * row_bytes),
+                                used,
+                            )
+                        };
+                        assert_eq!(
+                            test_row, ref_row,
+                            "direct sweep1 mismatch on dirty plane (packed={packed} tile_cols={tile_cols} pi={pi} r={r})"
+                        );
+                    }
+                }
+            }
+
+            // 2. Staggered `ntt_mul_sources_in_ram_to_store_skip_lo` with `max_ram_bytes = 0`
+            //    forces `sweep1_store_source_into_ram_planes` (`a_load_fits = false`).
+            let exp_ab = mul_limbs_karatsuba(&kernels, &a, &b, 32);
+            let skip_bits = 197u64;
+            let (sp_ab, got_w0) = ntt_mul_sources_in_ram_to_store_skip_lo(
+                &kernels,
+                &cache,
+                &sched,
+                &store,
+                CompactLimbSource::InStore { parked: &p_a, telemetry: &telemetry },
+                Some(CompactLimbSource::InStore { parked: &p_b, telemetry: &telemetry }),
+                spec,
+                a.len() + b.len(),
+                skip_bits,
+                0,
+            )
+            .unwrap();
+            let exp_w0 = crate::check::compute_limbs_w0(&kernels, &exp_ab);
+            assert_eq!(
+                got_w0, exp_w0,
+                "staggered mul w0 mismatch (packed={packed} tile_cols={tile_cols})"
+            );
+            let word_sk = (skip_bits / 64) as usize;
+            let bit_sk = (skip_bits % 64) as u32;
+            let mut exp_shifted: Vec<u64> = (word_sk..exp_ab.len())
+                .map(|i| {
+                    let lo = exp_ab[i] >> bit_sk;
+                    let hi = if bit_sk > 0 && i + 1 < exp_ab.len() {
+                        exp_ab[i + 1] << (64 - bit_sk)
+                    } else {
+                        0
+                    };
+                    lo | hi
+                })
+                .collect();
+            trim_limbs(&mut exp_shifted);
+            assert_eq!(
+                unpark(sp_ab),
+                exp_shifted,
+                "staggered mul shifted mismatch (packed={packed} tile_cols={tile_cols})"
+            );
+
+            // 3. Prime-batched fused merge with `max_ram_bytes = 0` and shifted `q2` forces
+            //    `sweep1_rows_to_planes` + `sweep1_columns_of_planes` on dirty recycled planes.
+            let q2_sh = 73u64;
+            let a_sh = shl_limbs(&a, q2_sh);
+            let exp_t = add_limbs(
+                &kernels,
+                &mul_limbs_karatsuba(&kernels, &a_sh, &b, 32),
+                &mul_limbs_karatsuba(&kernels, &c, &d, 32),
+            );
+            let exp_q = mul_limbs_karatsuba(&kernels, &a, &c, 32);
+            let a_eff = a.len() + q2_sh.div_ceil(64) as usize;
+            let merged = ntt_fused_merge_prime_batched_to_store(
+                &kernels,
+                &cache,
+                &sched,
+                &store,
+                &telemetry,
+                CompactLimbSource::InStore { parked: &p_a, telemetry: &telemetry },
+                q2_sh,
+                CompactLimbSource::InStore { parked: &p_b, telemetry: &telemetry },
+                Some((
+                    CompactLimbSource::InStore { parked: &p_c, telemetry: &telemetry },
+                    a_eff + c.len(),
+                )),
+                CompactLimbSource::InStore { parked: &p_c, telemetry: &telemetry },
+                0,
+                CompactLimbSource::InStore { parked: &p_d, telemetry: &telemetry },
+                None,
+                false,
+                (a_eff + b.len()).max(c.len() + d.len()) + 1,
+                spec,
+                0,
+                0.01,
+            )
+            .unwrap();
+            assert_eq!(
+                unpark(merged.t_out),
+                exp_t,
+                "pb merge T mismatch (packed={packed} tile_cols={tile_cols})"
+            );
+            assert_eq!(
+                unpark(merged.q_out.unwrap()),
+                exp_q,
+                "pb merge Q mismatch (packed={packed} tile_cols={tile_cols})"
+            );
         }
     }
 }
