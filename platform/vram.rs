@@ -1218,6 +1218,35 @@ impl VramMember {
         }
     }
 
+    /// Evicts oldest idle (`batches == 0`) cached host imports until at most `keep` entries remain.
+    fn evict_idle_cached_imports_locked(st: &mut VramInner, keep: usize) -> usize {
+        let mut evicted = 0usize;
+        while st.cached_imports.len() > keep {
+            let Some(oldest) = st.cached_imports.iter().position(|c| c.batches == 0) else {
+                break;
+            };
+            let old = st.cached_imports.remove(oldest);
+            unsafe { Self::destroy_imported_host_locked(st, old.buffer, old.memory) };
+            evicted += 1;
+        }
+        evicted
+    }
+
+    fn import_host_window_or_evict_locked(
+        &self,
+        st: &mut VramInner,
+        ptr: *const u8,
+        span_bytes: usize,
+    ) -> Option<(VkBuffer, VkDeviceMemory)> {
+        if let Some(pair) = self.import_host_window_locked(st, ptr, span_bytes) {
+            return Some(pair);
+        }
+        if Self::evict_idle_cached_imports_locked(st, 0) > 0 {
+            return self.import_host_window_locked(st, ptr, span_bytes);
+        }
+        None
+    }
+
     fn get_or_import_cached_slot_locked(
         &self,
         st: &mut VramInner,
@@ -1237,14 +1266,9 @@ impl VramMember {
             }
             return Some(hit.buffer);
         }
+        Self::evict_idle_cached_imports_locked(st, 95);
         let (h_buf, h_mem) =
-            self.import_host_window_locked(st, base_addr as *const u8, full_cap)?;
-        if st.cached_imports.len() >= 96
-            && let Some(oldest) = st.cached_imports.iter().position(|c| c.batches == 0)
-        {
-            let old = st.cached_imports.remove(oldest);
-            unsafe { Self::destroy_imported_host_locked(st, old.buffer, old.memory) };
-        }
+            self.import_host_window_or_evict_locked(st, base_addr as *const u8, full_cap)?;
         st.cached_imports.push(CachedHostImport {
             base_addr,
             byte_len: full_cap,
@@ -1331,7 +1355,9 @@ impl VramMember {
                     }
                     let w_span = w_end - w_off;
                     let w_ptr = unsafe { host_buf_ptr.add(w_off) };
-                    let Some((h_buf, h_mem)) = self.import_host_window_locked(st, w_ptr, w_span) else {
+                    let Some((h_buf, h_mem)) =
+                        self.import_host_window_or_evict_locked(st, w_ptr, w_span)
+                    else {
                         return Ok(false);
                     };
                     VRAM_DIRECT_IMPORTS.fetch_add(1, Ordering::Relaxed);
@@ -1367,7 +1393,9 @@ impl VramMember {
             }
             let win_span = win_end - win_off;
             let win_ptr = unsafe { host_buf_ptr.add(win_off) };
-            let Some((h_buf, h_mem)) = self.import_host_window_locked(st, win_ptr, win_span) else {
+            let Some((h_buf, h_mem)) =
+                self.import_host_window_or_evict_locked(st, win_ptr, win_span)
+            else {
                 return Ok(false);
             };
             VRAM_DIRECT_IMPORTS.fetch_add(1, Ordering::Relaxed);
@@ -1388,20 +1416,44 @@ impl VramMember {
         host_ptr: *mut u8,
         to_device: bool,
     ) -> Result<(), StoreError> {
+        const FALLBACK_WINDOW_BYTES: usize = 16 * 1024 * 1024;
         let win_align = (self.align as usize).max(HOST_IMPORT_ALIGN);
+        let mut max_win = FALLBACK_WINDOW_BYTES.max(win_align);
         let mut r_idx = 0usize;
+        let mut r_sub = 0usize;
         while r_idx < ranges.len() {
             let mut packed_bytes = 0usize;
-            let start_r = r_idx;
-            while r_idx < ranges.len() {
-                let r_len = ranges[r_idx].len;
-                if packed_bytes > 0 && packed_bytes + r_len > MAX_IMPORT_WINDOW_BYTES {
+            let mut chunk_slices: Vec<ByteRange> = Vec::new();
+            let mut cur_idx = r_idx;
+            let mut cur_sub = r_sub;
+            while cur_idx < ranges.len() {
+                let r = ranges[cur_idx];
+                let rem = r.len.saturating_sub(cur_sub);
+                if rem == 0 {
+                    cur_idx += 1;
+                    cur_sub = 0;
+                    continue;
+                }
+                let room = max_win.saturating_sub(packed_bytes);
+                if room == 0 {
                     break;
                 }
-                packed_bytes += r_len;
-                r_idx += 1;
+                let take = rem.min(room);
+                chunk_slices.push(ByteRange {
+                    device_offset: r.device_offset + (cur_sub as u64),
+                    host_offset: r.host_offset + cur_sub,
+                    len: take,
+                });
+                packed_bytes += take;
+                cur_sub += take;
+                if cur_sub >= r.len {
+                    cur_idx += 1;
+                    cur_sub = 0;
+                }
             }
             if packed_bytes == 0 {
+                r_idx = cur_idx;
+                r_sub = cur_sub;
                 continue;
             }
             VRAM_BOUNCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -1409,12 +1461,25 @@ impl VramMember {
             let layout = Layout::from_size_align(span, win_align).map_err(|_| StoreError::IoFailed)?;
             let tmp_ptr = unsafe { alloc_zeroed(layout) };
             if tmp_ptr.is_null() {
+                if max_win > win_align {
+                    max_win = (max_win / 2).max(win_align);
+                    continue;
+                }
                 return Err(StoreError::IoFailed);
             }
-            let mut tmp_ranges = Vec::with_capacity(r_idx - start_r);
+            let Some((h_buf, h_mem)) = self.import_host_window_or_evict_locked(st, tmp_ptr, span)
+            else {
+                unsafe { dealloc(tmp_ptr, layout) };
+                if max_win > win_align {
+                    max_win = (max_win / 2).max(win_align);
+                    continue;
+                }
+                return Err(StoreError::IoFailed);
+            };
+            let mut tmp_ranges = Vec::with_capacity(chunk_slices.len());
             let mut cur_tmp_off = 0usize;
-            for r in &ranges[start_r..r_idx] {
-                if to_device && r.len > 0 {
+            for r in &chunk_slices {
+                if to_device {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             (host_ptr as *const u8).add(r.host_offset),
@@ -1430,36 +1495,28 @@ impl VramMember {
                 });
                 cur_tmp_off += r.len;
             }
-
-            let res = if let Some((h_buf, h_mem)) =
-                self.import_host_window_locked(st, tmp_ptr, span)
-            {
-                let ops_res = self.build_slab_ops_locked(st, &tmp_ranges, 0, 0, to_device);
-                let sub_res =
-                    ops_res.and_then(|ops| self.submit_buffer_copies_locked(st, h_buf, &ops, to_device));
-                unsafe { Self::destroy_imported_host_locked(st, h_buf, h_mem) };
-                sub_res
-            } else {
-                Err(StoreError::IoFailed)
-            };
+            let ops_res = self.build_slab_ops_locked(st, &tmp_ranges, 0, 0, to_device);
+            let res =
+                ops_res.and_then(|ops| self.submit_buffer_copies_locked(st, h_buf, &ops, to_device));
+            unsafe { Self::destroy_imported_host_locked(st, h_buf, h_mem) };
 
             if res.is_ok() && !to_device {
                 let mut back_off = 0usize;
-                for r in &ranges[start_r..r_idx] {
-                    if r.len > 0 {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                tmp_ptr.add(back_off),
-                                host_ptr.add(r.host_offset),
-                                r.len,
-                            );
-                        }
+                for r in &chunk_slices {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            tmp_ptr.add(back_off),
+                            host_ptr.add(r.host_offset),
+                            r.len,
+                        );
                     }
                     back_off += r.len;
                 }
             }
             unsafe { dealloc(tmp_ptr, layout) };
             res?;
+            r_idx = cur_idx;
+            r_sub = cur_sub;
         }
         Ok(())
     }
@@ -1518,7 +1575,7 @@ impl VramMember {
             && (import_ptr as usize).is_multiple_of(win_align)
             && import_off + needed_span <= host_len
             && let Some((h_buf, h_mem)) =
-                self.import_host_window_locked(&st, import_ptr, needed_span)
+                self.import_host_window_or_evict_locked(&mut st, import_ptr, needed_span)
         {
             VRAM_DIRECT_IMPORTS.fetch_add(1, Ordering::Relaxed);
             let ops_res = self.build_slab_ops_locked(&mut st, ranges, 0, import_off, to_device);
