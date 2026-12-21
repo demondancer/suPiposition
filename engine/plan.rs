@@ -160,7 +160,7 @@ pub struct Calibration {
     pub devices: Vec<DeviceCalibration>,
 }
 
-const STATIC_CAL_MAGIC: u64 = 0x5355_5049_4341_4C33; // "SUPICAL3"
+const STATIC_CAL_MAGIC: u64 = 0x5355_5049_4341_4C34; // "SUPICAL4"
 
 struct PersistedStaticCal {
     core_ntt_bf_per_sec: Vec<(u64, f64)>,
@@ -748,19 +748,29 @@ fn measure_dynamic_startup(
     let nt_tile_cols = 64usize;
     // Stores known to stream leave nothing of either half in a cache. Where the halves take turns
     // as source and destination, all that is moved then comes from memory and goes back to it,
-    // whatever the size of the buffers. Other stores, and the comparison of the two kinds, take
-    // three times the last-level cache: with less, part of the figure comes from the cache.
+    // whatever the size of the buffers. Comparing streaming against ordinary stores on disjoint
+    // halves requires each half to outgrow the last-level cache (`3 * total_l3` per half, so
+    // `6 * total_l3` total) so ordinary writes cannot hide inside L3 writeback; ordinary-store
+    // bandwidth runs keep `3 * total_l3` total.
     let streams = known_nt.is_some_and(|(nt_eff, _)| nt_eff);
     let l2_shares = (nw as u64).saturating_mul(shares.min_l2_share);
     let target_total_bytes = if streams {
         l2_shares.saturating_mul(4)
+    } else if known_nt.is_none() {
+        (shares.total_l3.saturating_mul(6)).max(l2_shares.saturating_mul(8))
     } else {
         (shares.total_l3.saturating_mul(3)).max(l2_shares.saturating_mul(8))
     }
     .min((shares.total_ram / 8).max(shares.min_l2_share.saturating_mul(4))) as usize;
-    let nt_rows = ((target_total_bytes / nw) / (nt_cols * 8)).max(8);
+    let half_rows = ((target_total_bytes / nw) / (nt_cols * 8) / 2).max(4);
+    let nt_rows = half_rows * 2;
+    // Keep each worker's gathered tile scratch inside half its L2 share regardless of core count
+    // or L3 size by stepping through `half_rows` in bands.
+    let band_rows = ((shares.min_l2_share / 2) / ((nt_tile_cols * 8) as u64))
+        .max(4)
+        .min(half_rows as u64) as usize;
     let cfg_ord = MoveCfg {
-        rows: nt_rows as u64,
+        rows: band_rows as u64,
         cols: nt_tile_cols as u64,
         outer_stride_bytes: (nt_cols * 8) as u64,
         packed: 0,
@@ -772,100 +782,98 @@ fn measure_dynamic_startup(
         ..cfg_ord
     };
 
-    // Fault per-worker DRAM buffers on each worker's own thread/NUMA node before timing. They are
-    // written from end to end: pages touched in the order of the tiles come far more slowly.
+    // Fault per-worker DRAM buffers on each worker's own thread/NUMA node before timing, with
+    // 64-byte alignment padding so non-temporal stores never peel on an unaligned heap pointer.
+    // They are written from end to end: pages touched in the order of the tiles come far more
+    // slowly.
     let mut w_bufs: Vec<(Vec<f64>, Vec<f64>)> = (0..nw).map(|_| (Vec::new(), Vec::new())).collect();
     let w_bufs_ptr = w_bufs.as_mut_ptr() as usize;
     sched.on_each_worker(|| {
         let wi = crate::par::current_worker_idx().min(nw - 1);
         let slot = unsafe { &mut *(w_bufs_ptr as *mut (Vec<f64>, Vec<f64>)).add(wi) };
-        slot.0 = vec![1.0f64; nt_rows * nt_tile_cols];
-        slot.1 = vec![1.0f64; nt_rows * nt_cols];
+        slot.0 = vec![1.0f64; band_rows * nt_tile_cols + 8];
+        slot.1 = vec![1.0f64; nt_rows * nt_cols + 8];
     });
 
     let num_nt_tiles = nt_cols / nt_tile_cols;
-    let (nt_effective, nt_ratio) = if let Some((nt_eff, ratio)) = known_nt {
-        (nt_eff, ratio)
+    let half_elems = half_rows * nt_cols;
+    let run_half_sweep = |cfg: MoveCfg, flip: bool| -> f64 {
+        let (from, to) = if flip { (half_elems, 0) } else { (0, half_elems) };
+        let t0 = Instant::now();
+        sched.par_for(nw, 1, |wi| {
+            let slot = unsafe { &mut *(w_bufs_ptr as *mut (Vec<f64>, Vec<f64>)).add(wi) };
+            let off0 = ((64 - ((slot.0.as_ptr() as usize) & 63)) & 63) / 8;
+            let off1 = ((64 - ((slot.1.as_ptr() as usize) & 63)) & 63) / 8;
+            let tmp = unsafe { slot.0.as_mut_ptr().add(off0) };
+            let base = unsafe { slot.1.as_mut_ptr().add(off1) };
+            let mut r = 0usize;
+            while r < half_rows {
+                let rows_here = (half_rows - r).min(band_rows);
+                let cfg_here = if rows_here == band_rows {
+                    cfg
+                } else {
+                    MoveCfg {
+                        rows: rows_here as u64,
+                        ..cfg
+                    }
+                };
+                let row_off = r * nt_cols;
+                for ct in 0..num_nt_tiles {
+                    let col_off = row_off + ct * nt_tile_cols;
+                    unsafe {
+                        let src_p = base.add(from + col_off);
+                        let dst_p = base.add(to + col_off);
+                        (kernels.active.gather)(tmp, src_p as *const u8, &cfg_here);
+                        (kernels.active.scatter)(dst_p as *mut u8, tmp, &cfg_here);
+                    }
+                }
+                r += rows_here;
+            }
+            std::hint::black_box(unsafe { *tmp });
+        });
+        t0.elapsed().as_secs_f64().max(1e-9)
+    };
+
+    // Measure `nt_effective` and all-worker DRAM `gather` + `scatter` bandwidth on disjoint
+    // halves. When comparing streaming vs ordinary moves (`known_nt.is_none()`), each mode runs a
+    // warmup pass before timed alternating passes so neither hits dirty lines left by the other;
+    // the winning mode's best time directly supplies `ram_bw_bps` without a duplicate pass.
+    let (nt_effective, nt_ratio, bw_elapsed) = if let Some((nt_eff, ratio)) = known_nt {
+        let cfg_bw = if nt_eff { cfg_nt } else { cfg_ord };
+        let bw_trials = if cfg!(debug_assertions) {
+            1usize
+        } else if streams {
+            6usize
+        } else {
+            2usize
+        };
+        let mut best = f64::INFINITY;
+        for trial in 0..bw_trials {
+            let flip = streams && trial % 2 == 1;
+            best = best.min(run_half_sweep(cfg_bw, flip));
+        }
+        (nt_eff, ratio, best.max(1e-9))
     } else {
         let nt_probe_trials = if cfg!(debug_assertions) { 1usize } else { 3usize };
-        let mut sec_ord = f64::INFINITY;
         let mut sec_nt = f64::INFINITY;
-        for _ in 0..nt_probe_trials {
-            let t0 = Instant::now();
-            sched.par_for(nw, 1, |wi| {
-                let slot = unsafe { &mut *(w_bufs_ptr as *mut (Vec<f64>, Vec<f64>)).add(wi) };
-                for ct in 0..num_nt_tiles {
-                    unsafe {
-                        (kernels.active.scatter)(
-                            slot.1.as_mut_ptr().add(ct * nt_tile_cols) as *mut u8,
-                            slot.0.as_ptr(),
-                            &cfg_ord,
-                        );
-                    }
-                }
-            });
-            sec_ord = sec_ord.min(t0.elapsed().as_secs_f64().max(1e-9));
-
-            let t1 = Instant::now();
-            sched.par_for(nw, 1, |wi| {
-                let slot = unsafe { &mut *(w_bufs_ptr as *mut (Vec<f64>, Vec<f64>)).add(wi) };
-                for ct in 0..num_nt_tiles {
-                    unsafe {
-                        (kernels.active.scatter)(
-                            slot.1.as_mut_ptr().add(ct * nt_tile_cols) as *mut u8,
-                            slot.0.as_ptr(),
-                            &cfg_nt,
-                        );
-                    }
-                }
-            });
-            sec_nt = sec_nt.min(t1.elapsed().as_secs_f64().max(1e-9));
-            if sec_ord / sec_nt >= 0.96 {
-                break;
+        for trial in 0..nt_probe_trials {
+            let el = run_half_sweep(cfg_nt, trial % 2 == 1);
+            if nt_probe_trials == 1 || trial > 0 {
+                sec_nt = sec_nt.min(el);
+            }
+        }
+        let mut sec_ord = f64::INFINITY;
+        for trial in 0..nt_probe_trials {
+            let el = run_half_sweep(cfg_ord, trial % 2 == 1);
+            if nt_probe_trials == 1 || trial > 0 {
+                sec_ord = sec_ord.min(el);
             }
         }
         let ratio = sec_ord / sec_nt;
-        (ratio >= 0.96, ratio)
+        let nt_eff = ratio >= 1.05;
+        let best = if nt_eff { sec_nt } else { sec_ord };
+        (nt_eff, ratio, best.max(1e-9))
     };
-
-    // All-worker DRAM `gather` + `scatter` bandwidth on disjoint halves of pre-faulted DRAM buffers.
-    let half_rows = (nt_rows / 2).max(4);
-    let cfg_bw = MoveCfg {
-        rows: half_rows as u64,
-        ..(if nt_effective { cfg_nt } else { cfg_ord })
-    };
-    let bw_trials = if cfg!(debug_assertions) {
-        1usize
-    } else if streams {
-        6usize
-    } else if known_nt.is_some() {
-        2usize
-    } else {
-        3usize
-    };
-    let mut bw_elapsed = f64::INFINITY;
-    for trial in 0..bw_trials {
-        let (from, to) = if streams && trial % 2 == 1 {
-            (half_rows * nt_cols, 0)
-        } else {
-            (0, half_rows * nt_cols)
-        };
-        let t_bw = Instant::now();
-        sched.par_for(nw, 1, |wi| {
-            let slot = unsafe { &mut *(w_bufs_ptr as *mut (Vec<f64>, Vec<f64>)).add(wi) };
-            for ct in 0..num_nt_tiles {
-                unsafe {
-                    let src_p = slot.1.as_ptr().add(from + ct * nt_tile_cols);
-                    let dst_p = slot.1.as_mut_ptr().add(to + ct * nt_tile_cols);
-                    (kernels.active.gather)(slot.0.as_mut_ptr(), src_p as *const u8, &cfg_bw);
-                    (kernels.active.scatter)(dst_p as *mut u8, slot.0.as_ptr(), &cfg_bw);
-                }
-            }
-            std::hint::black_box(slot.0[0]);
-        });
-        bw_elapsed = bw_elapsed.min(t_bw.elapsed().as_secs_f64());
-    }
-    bw_elapsed = bw_elapsed.max(1e-9);
     let ram_bw_bps = ((nw * half_rows * nt_cols * 8 * 2) as f64 / bw_elapsed).max(8.0e9);
     drop(w_bufs);
 
