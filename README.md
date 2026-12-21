@@ -26,7 +26,7 @@ target/release/suPiposition 1e10 -output pi.txt -ssd /scratch/supi.store
 target/release/suPiposition 1e10 -output pi.txt -ssd /scratch/supi.store
 ```
 
-Options use a single `-`. Numbers accept underscores (`1_000_000_000`), scientific notation (`1e9`), SI suffixes (`K`/`M`/`G`/`T`), and IEC suffixes (`Ki`/`Mi`/`Gi`/`Ti`).
+Options use a single `-`. Numbers accept digits (`1000000000`), commas (`1,000,000,000`), scientific notation (`1e9`, `1.5E9`), and English suffixes (`M`/`B`/`T`/`Q` for million/billion/trillion/quadrillion, with optional decimals such as `2.5B`), all case-insensitive.
 
 | Option | Description |
 |---|---|

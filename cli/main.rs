@@ -20,54 +20,113 @@ use engine::{
     CheckpointStageKind, EngineConfig, StopCondition, least_memory_for_run, plan_only, run,
 };
 
-fn split_si_iec_suffix(clean: &str) -> (&str, u64, f64) {
-    if let Some(num) = clean.strip_suffix("Ki") {
-        (num, 1u64 << 10, (1u64 << 10) as f64)
-    } else if let Some(num) = clean.strip_suffix("Mi") {
-        (num, 1u64 << 20, (1u64 << 20) as f64)
-    } else if let Some(num) = clean.strip_suffix("Gi") {
-        (num, 1u64 << 30, (1u64 << 30) as f64)
-    } else if let Some(num) = clean.strip_suffix("Ti") {
-        (num, 1u64 << 40, (1u64 << 40) as f64)
-    } else if let Some(num) = clean.strip_suffix('K') {
-        (num, 1_000, 1.0e3)
-    } else if let Some(num) = clean.strip_suffix('M') {
-        (num, 1_000_000, 1.0e6)
-    } else if let Some(num) = clean.strip_suffix('G') {
-        (num, 1_000_000_000, 1.0e9)
-    } else if let Some(num) = clean.strip_suffix('T') {
-        (num, 1_000_000_000_000, 1.0e12)
+fn strip_english_suffix(s: &str) -> (&str, Option<u32>) {
+    let Some(last) = s.bytes().last() else {
+        return (s, None);
+    };
+    let exp = match last {
+        b'M' | b'm' => 6,
+        b'B' | b'b' => 9,
+        b'T' | b't' => 12,
+        b'Q' | b'q' => 15,
+        _ => return (s, None),
+    };
+    (&s[..s.len() - 1], Some(exp))
+}
+
+fn parse_int_digits(int_part: &str, allow_commas: bool, orig: &str) -> Result<String, String> {
+    if int_part.is_empty() {
+        return Err(format!("Invalid number '{orig}'"));
+    }
+    if !int_part.contains(',') {
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid number '{orig}'"));
+        }
+        return Ok(int_part.to_string());
+    }
+    if !allow_commas {
+        return Err(format!("Invalid comma in '{orig}'"));
+    }
+    let mut out = String::with_capacity(int_part.len());
+    for (idx, grp) in int_part.split(',').enumerate() {
+        let valid_len = if idx == 0 {
+            (1..=3).contains(&grp.len())
+        } else {
+            grp.len() == 3
+        };
+        if !valid_len || !grp.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid comma grouping in '{orig}'"));
+        }
+        out.push_str(grp);
+    }
+    Ok(out)
+}
+
+fn parse_mantissa_parts<'a>(
+    mant: &'a str,
+    allow_commas: bool,
+    orig: &str,
+) -> Result<(String, &'a str), String> {
+    if let Some((int_part, frac_part)) = mant.split_once('.') {
+        if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid decimal in '{orig}'"));
+        }
+        let int_digits = parse_int_digits(int_part, allow_commas, orig)?;
+        Ok((int_digits, frac_part))
     } else {
-        (clean, 1, 1.0)
+        let int_digits = parse_int_digits(mant, allow_commas, orig)?;
+        Ok((int_digits, ""))
     }
 }
 
 fn parse_count_u64(s: &str) -> Result<u64, String> {
-    let clean = s.trim().replace('_', "");
-    if clean.is_empty() {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
         return Err("Empty number".to_string());
     }
-    let (num_part, mult, _) = split_si_iec_suffix(&clean);
-    if let Some((mant, exp)) = num_part.split_once(['e', 'E']) {
-        let m: u64 = mant
-            .parse()
-            .map_err(|_| format!("Invalid integer mantissa in '{s}'"))?;
-        let e: u32 = exp
+    let (body, suffix_exp) = strip_english_suffix(trimmed);
+    let (mant, scale_exp, allow_commas) = if let Some(exp) = suffix_exp {
+        if body.contains(['e', 'E']) {
+            return Err(format!(
+                "Cannot combine scientific notation and suffix in '{s}'"
+            ));
+        }
+        (body, exp, true)
+    } else if let Some((m, e_str)) = body.split_once(['e', 'E']) {
+        let e_digits = e_str.strip_prefix('+').unwrap_or(e_str);
+        if e_digits.is_empty() || !e_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid exponent in '{s}'"));
+        }
+        let e: u32 = e_digits
             .parse()
             .map_err(|_| format!("Invalid exponent in '{s}'"))?;
-        let pow10 = 10u64
-            .checked_pow(e)
-            .ok_or_else(|| format!("Overflow in '{s}'"))?;
-        return m
-            .checked_mul(pow10)
-            .and_then(|v| v.checked_mul(mult))
-            .ok_or_else(|| format!("Overflow in '{s}'"));
+        (m, e, false)
+    } else {
+        (body, 0, true)
+    };
+
+    let (int_digits, raw_frac) = parse_mantissa_parts(mant, allow_commas, s)?;
+    let frac = raw_frac.trim_end_matches('0');
+    if frac.len() > scale_exp as usize {
+        return Err(format!("Non-integer count '{s}'"));
     }
-    let base: u64 = num_part
-        .parse()
-        .map_err(|_| format!("Invalid integer '{s}'"))?;
-    base.checked_mul(mult)
-        .ok_or_else(|| format!("Overflow in '{s}'"))
+    let mut val: u128 = 0;
+    for b in int_digits.bytes().chain(frac.bytes()) {
+        val = val
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as u128))
+            .ok_or_else(|| format!("Overflow in '{s}'"))?;
+    }
+    let shift = scale_exp - (frac.len() as u32);
+    if val != 0 && shift > 0 {
+        let pow10 = 10u128
+            .checked_pow(shift)
+            .ok_or_else(|| format!("Overflow in '{s}'"))?;
+        val = val
+            .checked_mul(pow10)
+            .ok_or_else(|| format!("Overflow in '{s}'"))?;
+    }
+    u64::try_from(val).map_err(|_| format!("Overflow in '{s}'"))
 }
 
 fn parse_ssd_arg(arg: &str) -> Result<(PathBuf, Option<u64>), String> {
@@ -121,12 +180,41 @@ fn parse_synthetic_profile(spec: &str) -> Result<Profile, String> {
 }
 
 fn parse_rate_f64(s: &str) -> Result<f64, String> {
-    let clean = s.trim().replace('_', "");
-    if clean.is_empty() {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
         return Err("Empty rate".to_string());
     }
-    let (num_part, _, mult) = split_si_iec_suffix(&clean);
-    let val: f64 = num_part
+    let (body, suffix_exp) = strip_english_suffix(trimmed);
+    let (mant, exp_str, mult, allow_commas) = if let Some(exp) = suffix_exp {
+        if body.contains(['e', 'E']) {
+            return Err(format!(
+                "Cannot combine scientific notation and suffix in '{s}'"
+            ));
+        }
+        (body, None, 10f64.powi(exp as i32), true)
+    } else if let Some((m, e_str)) = body.split_once(['e', 'E']) {
+        let e_digits = e_str
+            .strip_prefix('+')
+            .or_else(|| e_str.strip_prefix('-'))
+            .unwrap_or(e_str);
+        if e_digits.is_empty() || !e_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid exponent in '{s}'"));
+        }
+        (m, Some(e_str), 1.0, false)
+    } else {
+        (body, None, 1.0, true)
+    };
+    let (int_digits, frac) = parse_mantissa_parts(mant, allow_commas, s)?;
+    let mut canonical = int_digits;
+    if !frac.is_empty() {
+        canonical.push('.');
+        canonical.push_str(frac);
+    }
+    if let Some(e) = exp_str {
+        canonical.push('e');
+        canonical.push_str(e);
+    }
+    let val: f64 = canonical
         .parse()
         .map_err(|_| format!("Invalid float rate '{s}'"))?;
     let out = val * mult;
@@ -191,8 +279,8 @@ fn parse_supplied_calibration(spec: &str) -> Result<Calibration, String> {
 fn print_usage() {
     eprintln!(
         "Usage: suPiposition <digits> [options]\n\
-         Numbers accept underscores, scientific notation (1e9), SI K/M/G/T (10^3..10^12),\n\
-         and IEC Ki/Mi/Gi/Ti (2^10..2^40).\n\
+         Numbers accept digits (1000000000), commas (1,000,000,000), scientific notation\n\
+         (1e9, 1.5E9), and English suffixes M/B/T/Q (10^6..10^15, e.g. 2.5B; case-insensitive).\n\
          Options:\n  \
            -output <path>                 Output file for digits (default: pi.txt)\n  \
            -format <text|packed19>        Output format (default: text)\n  \
@@ -681,40 +769,73 @@ mod tests {
 
     #[test]
     fn a_described_machine_may_have_several_last_level_caches() {
-        let one = parse_synthetic_profile("8,16,48Ki,1Mi,96Mi,48Gi").unwrap();
+        let one = parse_synthetic_profile("8,16,49152,1048576,100663296,51539607552").unwrap();
         assert_eq!((one.cores, one.threads, one.l3.len()), (8, 16, 1));
         assert_eq!(one.l3[0].size, 96 * 1024 * 1024);
-        let many = parse_synthetic_profile("192,384,48Ki,1Mi,24x32Mi,1Ti").unwrap();
+        let many = parse_synthetic_profile("192,384,49152,1048576,24x33554432,1099511627776").unwrap();
         assert_eq!((many.cores, many.threads, many.l3.len()), (192, 384, 24));
         assert!(many.l3.iter().all(|c| c.size == 32 * 1024 * 1024 && c.threads.len() == 16));
         assert_eq!(many.ram.len(), 24);
-        assert!(parse_synthetic_profile("8,16,48Ki,1Mi,x32Mi,48Gi").is_err());
-        assert!(parse_synthetic_profile("8,16,48Ki,1Mi").is_err());
+        assert!(parse_synthetic_profile("8,16,49152,1048576,x33554432,51539607552").is_err());
+        assert!(parse_synthetic_profile("8,16,49152,1048576").is_err());
     }
 
     #[test]
-    fn uniform_si_and_iec_suffixes_and_strict_calibration_flags() {
-        assert_eq!(parse_count_u64("1K").unwrap(), 1_000);
-        assert_eq!(parse_count_u64("1M").unwrap(), 1_000_000);
-        assert_eq!(parse_count_u64("1G").unwrap(), 1_000_000_000);
-        assert_eq!(parse_count_u64("1T").unwrap(), 1_000_000_000_000);
+    fn number_formats_and_strict_calibration_flags() {
+        assert_eq!(parse_count_u64("1000000000").unwrap(), 1_000_000_000);
+        assert_eq!(parse_count_u64("1,000,000,000").unwrap(), 1_000_000_000);
         assert_eq!(parse_count_u64("1e9").unwrap(), 1_000_000_000);
-        assert_eq!(parse_count_u64("1_000_000_000").unwrap(), 1_000_000_000);
-        assert_eq!(parse_count_u64("48Ki").unwrap(), 48 * 1024);
-        assert_eq!(parse_count_u64("320Mi").unwrap(), 320 * 1024 * 1024);
-        assert_eq!(parse_count_u64("1Gi").unwrap(), 1u64 << 30);
-        assert_eq!(parse_count_u64("1Ti").unwrap(), 1u64 << 40);
-        assert!(parse_count_u64("1g").is_err());
-        assert!(parse_count_u64("1k").is_err());
-        assert!(parse_count_u64("1gi").is_err());
+        assert_eq!(parse_count_u64("1E9").unwrap(), 1_000_000_000);
+        assert_eq!(parse_count_u64("1.5e9").unwrap(), 1_500_000_000);
+        assert_eq!(parse_count_u64("1.5E9").unwrap(), 1_500_000_000);
+        assert_eq!(parse_count_u64("1M").unwrap(), 1_000_000);
+        assert_eq!(parse_count_u64("1m").unwrap(), 1_000_000);
+        assert_eq!(parse_count_u64("1B").unwrap(), 1_000_000_000);
+        assert_eq!(parse_count_u64("2.5b").unwrap(), 2_500_000_000);
+        assert_eq!(parse_count_u64("1T").unwrap(), 1_000_000_000_000);
+        assert_eq!(parse_count_u64("1.5t").unwrap(), 1_500_000_000_000);
+        assert_eq!(parse_count_u64("1Q").unwrap(), 1_000_000_000_000_000);
+        assert_eq!(parse_count_u64("1.25q").unwrap(), 1_250_000_000_000_000);
+        assert_eq!(parse_count_u64("0").unwrap(), 0);
+        assert_eq!(parse_count_u64("18446744073709551615").unwrap(), u64::MAX);
 
-        assert_eq!(parse_rate_f64("5G").unwrap(), 5.0e9);
-        assert_eq!(parse_rate_f64("1Gi").unwrap(), (1u64 << 30) as f64);
-        assert!(parse_rate_f64("5g").is_err());
+        for bad in [
+            "1_000_000_000",
+            "1K",
+            "1k",
+            "1G",
+            "1g",
+            "48Ki",
+            "320Mi",
+            "1Gi",
+            "1Ti",
+            "1.5",
+            "1.0000001M",
+            "1,00",
+            ",100",
+            "100,",
+            "1,,000",
+            "1,000e3",
+            "1e3M",
+            "20000Q",
+        ] {
+            assert!(parse_count_u64(bad).is_err(), "'{bad}' should be rejected");
+        }
 
-        assert!(parse_supplied_calibration("5G,180G,1").is_ok());
-        assert!(parse_supplied_calibration("5G,180G,0").is_ok());
-        assert!(parse_supplied_calibration("5G,180G,true").is_err());
-        assert!(parse_supplied_calibration("5G,180G,nt").is_err());
+        assert_eq!(parse_rate_f64("5B").unwrap(), 5.0e9);
+        assert_eq!(parse_rate_f64("2.5b").unwrap(), 2.5e9);
+        assert_eq!(parse_rate_f64("1.5e9").unwrap(), 1.5e9);
+        assert_eq!(parse_rate_f64("1.5E9").unwrap(), 1.5e9);
+        assert_eq!(parse_rate_f64("1T").unwrap(), 1.0e12);
+        assert_eq!(parse_rate_f64("1q").unwrap(), 1.0e15);
+        assert!(parse_rate_f64("5G").is_err());
+        assert!(parse_rate_f64("1Gi").is_err());
+        assert!(parse_rate_f64("5_000").is_err());
+
+        assert!(parse_supplied_calibration("5B,180B,1").is_ok());
+        assert!(parse_supplied_calibration("5B,180B,0").is_ok());
+        assert!(parse_supplied_calibration("5G,180G,1").is_err());
+        assert!(parse_supplied_calibration("5B,180B,true").is_err());
+        assert!(parse_supplied_calibration("5B,180B,nt").is_err());
     }
 }

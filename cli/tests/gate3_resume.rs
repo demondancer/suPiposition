@@ -104,8 +104,8 @@ fn gate3_stop_and_resume_each_checkpoint_kind_new_process() {
         let out_file = dir.file(&format!("pi_{stage}.txt"));
         let ssd0 = dir.file(&format!("ssd0_{stage}.bin"));
         let ssd1 = dir.file(&format!("ssd1_{stage}.bin"));
-        let s0_spec = format!("{}@8Mi", ssd0.display());
-        let s1_spec = format!("{}@8Mi", ssd1.display());
+        let s0_spec = format!("{}@8388608", ssd0.display());
+        let s1_spec = format!("{}@8388608", ssd1.display());
 
         // Process 1: run until first checkpoint of `stage`, then stop cleanly (exit code 75).
         let p1 = run_cli(&[
@@ -189,8 +189,8 @@ fn gate3_stop_and_resume_each_checkpoint_kind_new_process() {
     let out_p19 = dir.file("pi_conv.p19");
     let ssd0_p = dir.file("ssd0_p19.bin");
     let ssd1_p = dir.file("ssd1_p19.bin");
-    let sp0 = format!("{}@8Mi", ssd0_p.display());
-    let sp1 = format!("{}@8Mi", ssd1_p.display());
+    let sp0 = format!("{}@8388608", ssd0_p.display());
+    let sp1 = format!("{}@8388608", ssd1_p.display());
     let pp1 = run_cli(&[
         digits,
         "-output",
@@ -237,8 +237,8 @@ fn gate3_resume_under_changed_profile_and_regrouped_stripes() {
     //    under a 1-core tiny-L1/tiny-RAM out-of-core profile!
     for stage in ["series", "finish", "convert"] {
         let out_f = dir.file(&format!("prof_{stage}.txt"));
-        let s0 = format!("{}@8Mi", dir.file(&format!("s0_{stage}.bin")).display());
-        let s1 = format!("{}@8Mi", dir.file(&format!("s1_{stage}.bin")).display());
+        let s0 = format!("{}@8388608", dir.file(&format!("s0_{stage}.bin")).display());
+        let s1 = format!("{}@8388608", dir.file(&format!("s1_{stage}.bin")).display());
 
         let r1 = run_cli(&[
             digits,
@@ -246,7 +246,7 @@ fn gate3_resume_under_changed_profile_and_regrouped_stripes() {
             out_f.to_str().unwrap(),
             "-vram_off",
             "-profile",
-            "4,8,32Ki,1Mi,16Mi,64Mi",
+            "4,8,32768,1048576,16777216,67108864",
             "-ssd",
             &s0,
             "-ssd",
@@ -264,7 +264,7 @@ fn gate3_resume_under_changed_profile_and_regrouped_stripes() {
             out_f.to_str().unwrap(),
             "-vram_off",
             "-profile",
-            "1,1,4Ki,8Ki,0,64Ki",
+            "1,1,4096,8192,0,65536",
             "-ssd",
             &s0,
             "-ssd",
@@ -377,7 +377,7 @@ fn gate3_resume_with_any_one_ssd_file_removed_and_reordered_names() {
             dir.file(&format!("c{remove_idx}_1.bin")),
             dir.file(&format!("c{remove_idx}_2.bin")),
         ];
-        let specs: Vec<String> = ssds.iter().map(|p| format!("{}@8Mi", p.display())).collect();
+        let specs: Vec<String> = ssds.iter().map(|p| format!("{}@8388608", p.display())).collect();
 
         // Process 1: write 3-SSD parity-striped `finish` checkpoint and stop.
         let p1 = run_cli(&[
@@ -411,11 +411,11 @@ fn gate3_resume_with_any_one_ssd_file_removed_and_reordered_names() {
         fs::rename(&ssds[surv[1]], &ren_hi).unwrap();
         fs::rename(&ssds[surv[0]], &ren_lo).unwrap();
 
-        let spec_hi = format!("{}@8Mi", ren_hi.display());
-        let spec_lo = format!("{}@8Mi", ren_lo.display());
+        let spec_hi = format!("{}@8388608", ren_hi.display());
+        let spec_lo = format!("{}@8388608", ren_lo.display());
 
         let p2 = if remove_idx == 1 {
-            let blank_mid = format!("{}@8Mi", ssds[1].display());
+            let blank_mid = format!("{}@8388608", ssds[1].display());
             run_cli(&[
                 digits,
                 "-output",
@@ -468,8 +468,8 @@ fn gate3_stop_while_writing_record_or_output_file() {
     let out_rec = dir.file("partial_rec.txt");
     let ssd0 = dir.file("prec_ssd0.bin");
     let ssd1 = dir.file("prec_ssd1.bin");
-    let s0 = format!("{}@8Mi", ssd0.display());
-    let s1 = format!("{}@8Mi", ssd1.display());
+    let s0 = format!("{}@8388608", ssd0.display());
+    let s1 = format!("{}@8388608", ssd1.display());
 
     // Step 1: Write valid checkpoint serial=1 (into slot 1) and stop.
     let p1 = run_cli(&[
@@ -544,8 +544,8 @@ fn gate3_stop_while_writing_record_or_output_file() {
 
     // --- Case B: Interrupted while writing output file after a `Convert` checkpoint! ---
     let out_conv = dir.file("partial_out.txt");
-    let cs0 = format!("{}@8Mi", dir.file("cout_s0.bin").display());
-    let cs1 = format!("{}@8Mi", dir.file("cout_s1.bin").display());
+    let cs0 = format!("{}@8388608", dir.file("cout_s0.bin").display());
+    let cs1 = format!("{}@8388608", dir.file("cout_s1.bin").display());
     let cp1 = run_cli(&[
         digits,
         "-output",
@@ -660,7 +660,7 @@ fn gate3_resume_after_a_kill_with_a_directly_written_output_file() {
 /// rest of the series again.
 #[test]
 fn gate3_a_series_stopped_twice_keeps_what_its_checkpoint_saved() {
-    const CAL: &str = "20G,60G,1,1G,32,128,2G,1G";
+    const CAL: &str = "20B,60B,1,1B,32,128,2B,1B";
     let (kernels, _) = Kernels::bind_and_verify(kernels::supi_bind);
     let dir = TempTestDir::new("twice");
     // The newest record of an SSD file: its serial, whether it is of the series, and the leaves
@@ -692,7 +692,7 @@ fn gate3_a_series_stopped_twice_keeps_what_its_checkpoint_saved() {
     let mut expected: HashMap<&str, Vec<u8>> = HashMap::new();
     for (n, &(digits, ram_mib, nth)) in cases.iter().enumerate() {
         let case = format!("{digits} digits in {ram_mib} MiB, stopped at checkpoint {nth}");
-        let profile = format!("8,16,48Ki,1Mi,96Mi,{ram_mib}Mi");
+        let profile = format!("8,16,49152,1048576,100663296,{}", ram_mib * 1024 * 1024);
         if !expected.contains_key(digits) {
             let base = dir.file(&format!("base_{digits}.txt"));
             let out = run_cli(&[digits, "-output", base.to_str().unwrap(), "-vram_off"]);
@@ -701,7 +701,7 @@ fn gate3_a_series_stopped_twice_keeps_what_its_checkpoint_saved() {
         }
         let out = dir.file(&format!("pi_{n}.txt"));
         let ssd = dir.file(&format!("ssd_{n}.bin"));
-        let ssd_spec = format!("{}@1Gi", ssd.display());
+        let ssd_spec = format!("{}@1073741824", ssd.display());
         let start = |extra: &[&str]| -> Output {
             let mut args = vec![
                 digits,
@@ -847,7 +847,7 @@ fn gate3_a_store_device_fails_while_a_resumed_run_takes_its_record_back() {
 /// wrote the right digits and reported another check word. No checkpoint is written there now.
 #[test]
 fn gate3_a_run_stopped_after_any_checkpoint_reports_the_same_check_word() {
-    const CAL: &str = "20G,60G,1,1G,32,128,2G,1G";
+    const CAL: &str = "20B,60B,1,1B,32,128,2B,1B";
     let dir = TempTestDir::new("every");
     let figure_after = |text: &str, key: &str| -> Option<u64> {
         let at = text.find(key)? + key.len();
@@ -861,10 +861,10 @@ fn gate3_a_run_stopped_after_any_checkpoint_reports_the_same_check_word() {
     };
     for &(digits, ram_mib) in cases {
         let case = format!("{digits} digits in {ram_mib} MiB");
-        let profile = format!("8,16,48Ki,1Mi,96Mi,{ram_mib}Mi");
+        let profile = format!("8,16,49152,1048576,100663296,{}", ram_mib * 1024 * 1024);
         let out = dir.file(&format!("pi_{digits}.txt"));
         let ssd = dir.file(&format!("ssd_{digits}.bin"));
-        let ssd_spec = format!("{}@1Gi", ssd.display());
+        let ssd_spec = format!("{}@1073741824", ssd.display());
         let start = |extra: &[&str]| -> (Option<i32>, String) {
             let mut args = vec![
                 digits,
@@ -927,8 +927,8 @@ fn gate3_every_startup_case_of_section_11() {
         let out_p = dir.file(&format!("{tag}.txt"));
         let s0_p = dir.file(&format!("{tag}_s0.bin"));
         let s1_p = dir.file(&format!("{tag}_s1.bin"));
-        let s0_arg = format!("{}@8Mi", s0_p.display());
-        let s1_arg = format!("{}@8Mi", s1_p.display());
+        let s0_arg = format!("{}@8388608", s0_p.display());
+        let s1_arg = format!("{}@8388608", s1_p.display());
         let r = run_cli(&[
             "5000",
             "-output",
@@ -1066,7 +1066,7 @@ fn gate3_every_startup_case_of_section_11() {
             ver_out.to_str().unwrap(),
             "-vram_off",
             "-ssd",
-            &format!("{}@4Mi", ver_ssd_path.display()),
+            &format!("{}@4194304", ver_ssd_path.display()),
         ]);
         assert!(!cli_ver.status.success());
         assert!(
@@ -1097,7 +1097,7 @@ fn gate3_every_startup_case_of_section_11() {
         fs::write(&corrupt_ssd, &img).unwrap();
 
         let out_c = dir.file("corrupt_out.txt");
-        let spec_c = format!("{}@8Mi", corrupt_ssd.display());
+        let spec_c = format!("{}@8388608", corrupt_ssd.display());
         let res_fail = run_cli(&[
             "5000",
             "-output",

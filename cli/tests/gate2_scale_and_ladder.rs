@@ -1578,7 +1578,7 @@ fn gate2_cli_profile_and_supplied_calibration_plan_only_is_deterministic() {
                 "-plan_only",
                 "-vram_off",
                 "-profile",
-                "8,16,32Ki,512Ki,32Mi,64Gi",
+                "8,16,32768,524288,33554432,68719476736",
                 "-calibration",
                 cal_arg,
             ])
@@ -1593,14 +1593,14 @@ fn gate2_cli_profile_and_supplied_calibration_plan_only_is_deterministic() {
         String::from_utf8(out.stdout).expect("utf8 stdout")
     };
 
-    let fast_1 = run_cli("5G,180G,1,3G,32,128");
-    let fast_2 = run_cli("5G,180G,1,3G,32,128");
+    let fast_1 = run_cli("5B,180B,1,3B,32,128");
+    let fast_2 = run_cli("5B,180B,1,3B,32,128");
     assert_eq!(
         fast_1, fast_2,
         "-profile + -calibration -plan_only must be 100% deterministic across invocations"
     );
 
-    let slow = run_cli("1G,30G,0,1G,16,64");
+    let slow = run_cli("1B,30B,0,1B,16,64");
     let parse_planned_sec = |s: &str| -> f64 {
         let idx = s.find("planned_sec=").expect("planned_sec in output") + "planned_sec=".len();
         s[idx..].split_whitespace().next().unwrap().parse::<f64>().unwrap()
@@ -2144,7 +2144,7 @@ fn gate2_described_large_machines_write_the_same_digits() {
                 "-profile".to_string(),
                 p.to_string(),
                 "-calibration".to_string(),
-                "5G,180G,1,3G,32,128".to_string(),
+                "5B,180B,1,3B,32,128".to_string(),
             ]);
         }
         let out = std::process::Command::new(bin)
@@ -2170,9 +2170,9 @@ fn gate2_described_large_machines_write_the_same_digits() {
         assert_eq!(here, "404089929205932130", "the first million digits");
     }
     for (tag, profile) in [
-        ("two_sockets_384_threads_24_caches", "192,384,48Ki,1Mi,24x32Mi,1Ti"),
-        ("four_tiles_256_cores", "256,256,48Ki,2Mi,4x320Mi,1Ti"),
-        ("1024_threads_64_caches", "512,1024,48Ki,1Mi,64x32Mi,4Ti"),
+        ("two_sockets_384_threads_24_caches", "192,384,49152,1048576,24x33554432,1099511627776"),
+        ("four_tiles_256_cores", "256,256,49152,2097152,4x335544320,1099511627776"),
+        ("1024_threads_64_caches", "512,1024,49152,1048576,64x33554432,4398046511104"),
     ] {
         assert_eq!(
             hash_of(tag, Some(profile)),
@@ -2202,9 +2202,9 @@ fn gate2_a_merge_with_its_p_lent_out_keeps_its_form() {
             "100000000",
             "-vram_off",
             "-profile",
-            "256,256,48Ki,2Mi,4x320Mi,1Ti",
+            "256,256,49152,2097152,4x335544320,1099511627776",
             "-calibration",
-            "5G,180G,1,3G,32,128",
+            "5B,180B,1,3B,32,128",
             "-output",
         ])
         .arg(&out_path)
@@ -2260,8 +2260,8 @@ fn gate2_a_kernel_frame_fits_the_stack_of_every_worker() {
         std::env::temp_dir().join(format!("supi_gate2_stack_cal_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&cache_dir);
     for (tag, profile) in [
-        ("64_cores_one_cache", "64,64,48Ki,2Mi,320Mi,256Gi"),
-        ("128_cores_two_caches", "128,128,48Ki,2Mi,2x320Mi,512Gi"),
+        ("64_cores_one_cache", "64,64,49152,2097152,335544320,274877906944"),
+        ("128_cores_two_caches", "128,128,49152,2097152,2x335544320,549755813888"),
     ] {
         let out_path = std::env::temp_dir()
             .join(format!("supi_gate2_stack_{}_{tag}.txt", std::process::id()));
@@ -2327,10 +2327,10 @@ fn gate2_a_run_in_memory_commits_no_more_than_its_profile_has() {
     } else {
         ("100000000", "199405406068015690")
     };
-    const CAL: &str = "5G,180G,1,3G,32,128";
+    const CAL: &str = "5B,180B,1,3B,32,128";
     // The least memory that the planner admits the run with, under these cores and caches.
     let planned = std::process::Command::new(bin)
-        .args([digits, "-plan_only", "-vram_off", "-profile", "8,16,48Ki,1Mi,96Mi,64Gi", "-calibration", CAL])
+        .args([digits, "-plan_only", "-vram_off", "-profile", "8,16,49152,1048576,100663296,68719476736", "-calibration", CAL])
         .output()
         .expect("spawn suPiposition");
     let text = String::from_utf8_lossy(&planned.stdout).into_owned();
@@ -2349,7 +2349,7 @@ fn gate2_a_run_in_memory_commits_no_more_than_its_profile_has() {
         std::env::temp_dir().join(format!("supi_gate2_ledger_{}.txt", std::process::id()));
     let out = std::process::Command::new(bin)
         .args([digits, "-vram_off", "-profile"])
-        .arg(format!("8,16,48Ki,1Mi,96Mi,{ram_mib}Mi"))
+        .arg(format!("8,16,49152,1048576,100663296,{ram_bytes}"))
         .args(["-calibration", CAL, "-output"])
         .arg(&out_path)
         .output()
@@ -2454,7 +2454,7 @@ fn own_memory_peak(
 /// back before they touched it.
 #[test]
 fn gate2_a_run_in_little_memory_keeps_to_it() {
-    const CAL: &str = "20G,60G,1,1G,32,128,2G,1G";
+    const CAL: &str = "20B,60B,1,1B,32,128,2B,1B";
     // (digits, their check word, MiB of memory, cores: two threads on each, the GPU's memory too)
     let cases: &[(&str, &str, u64, u64, bool)] = if cfg!(debug_assertions) {
         &[
@@ -2481,9 +2481,9 @@ fn gate2_a_run_in_little_memory_keeps_to_it() {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_suPiposition"))
             .args((!with_gpu).then_some("-vram_off"))
             .args([digits, "-discard", "-calibration", CAL, "-profile"])
-            .arg(format!("{cores},{},48Ki,1Mi,96Mi,{ram_mib}Mi", 2 * cores))
+            .arg(format!("{cores},{},49152,1048576,100663296,{}", 2 * cores, ram_mib * 1024 * 1024))
             .arg("-ssd")
-            .arg(format!("{}@4Gi", ssd_path.display()))
+            .arg(format!("{}@4294967296", ssd_path.display()))
             .arg("-output")
             .arg(&out_path)
             .stdout(std::process::Stdio::piped())
@@ -2550,15 +2550,15 @@ fn gate2_the_subtrees_of_a_series_in_little_memory_keep_to_it() {
     };
     let (out_path, ssd_path) = (temp("pi.txt"), temp("ssd.bin"));
     for (machine, calibration, ram_mib) in [
-        ("8,16,48Ki,2048Ki,64Mi", "5G,30G,1,1G,32,128,7G,5G", 128u64),
-        ("4,8,48Ki,2048Ki,32Mi", "10G,60G,1,1G,32,128,7G,5G", 72),
+        ("8,16,49152,2097152,67108864", "5B,30B,1,1B,32,128,7B,5B", 128u64),
+        ("4,8,49152,2097152,33554432", "10B,60B,1,1B,32,128,7B,5B", 72),
     ] {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_suPiposition"))
             .args([digits, "-vram_off", "-discard", "-calibration", calibration])
             .arg("-profile")
-            .arg(format!("{machine},{ram_mib}Mi"))
+            .arg(format!("{machine},{}", ram_mib * 1024 * 1024))
             .arg("-ssd")
-            .arg(format!("{}@4Gi", ssd_path.display()))
+            .arg(format!("{}@4294967296", ssd_path.display()))
             .arg("-output")
             .arg(&out_path)
             .stdout(std::process::Stdio::piped())
@@ -2604,7 +2604,7 @@ fn gate2_the_subtrees_of_a_series_in_little_memory_keep_to_it() {
 /// record held several times the memory described to it.
 #[test]
 fn gate2_a_resumed_run_in_little_memory_keeps_to_it() {
-    const CAL: &str = "20G,60G,1,1G,32,128,2G,1G";
+    const CAL: &str = "20B,60B,1,1B,32,128,2B,1B";
     let (digits, hash, ram_mib): (&str, &str, u64) = if cfg!(debug_assertions) {
         ("1000000", "404089929205932130", 24)
     } else {
@@ -2621,9 +2621,9 @@ fn gate2_a_resumed_run_in_little_memory_keeps_to_it() {
         let run = |extra: &[&str]| -> (std::process::ExitStatus, String, Option<u64>) {
             let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_suPiposition"))
                 .args([digits, "-vram_off", "-calibration", CAL, "-profile"])
-                .arg(format!("8,16,48Ki,1Mi,96Mi,{ram_mib}Mi"))
+                .arg(format!("8,16,49152,1048576,100663296,{}", ram_mib * 1024 * 1024))
                 .arg("-ssd")
-                .arg(format!("{}@4Gi", ssd_path.display()))
+                .arg(format!("{}@4294967296", ssd_path.display()))
                 .arg("-output")
                 .arg(&out_path)
                 .args(extra)
@@ -2691,7 +2691,7 @@ fn gate2_a_run_in_little_memory_has_room_on_its_store() {
     let (out_path, ssd_path) = (temp("pi.txt"), temp("ssd.bin"));
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_suPiposition"))
         .args([digits, "-vram_off", "-discard", "-checkpoint_mult", "0.0001"])
-        .args(["-calibration", "20G,60G,1,1G,32,128,2G,1G", "-profile", "8,16,48Ki,1Mi,96Mi,24Mi"])
+        .args(["-calibration", "20B,60B,1,1B,32,128,2B,1B", "-profile", "8,16,49152,1048576,100663296,25165824"])
         .arg("-ssd")
         .arg(&ssd_path)
         .arg("-output")
