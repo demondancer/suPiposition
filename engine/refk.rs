@@ -679,47 +679,183 @@ pub fn fma_sub_mod(a: f64, b: f64, p: f64) -> f64 {
     if d < 0.0 { d + p } else { d }
 }
 
+const F64_U52_MAGIC: f64 = 4503599627370496.0; // 2^52 = 0x4330_0000_0000_0000
+const F64_U52_BITS: u64 = 0x4330_0000_0000_0000;
+const F64_I51_MAGIC: f64 = 6755399441055744.0; // 3 * 2^51 = 0x4338_0000_0000_0000
+const F64_I51_BITS: u64 = 0x4338_0000_0000_0000;
+const F64_I51_LIMIT: f64 = 2251799813685248.0; // 2^51
+
+/// Exact branchless conversion of an integer-valued `f64` in `[0, 2^52)` to `u64` (auto-vectorizes).
+#[inline(always)]
+fn f64_to_u64_52(x: f64) -> u64 {
+    debug_assert!(x >= 0.0 && x < F64_U52_MAGIC);
+    (x + F64_U52_MAGIC).to_bits() ^ F64_U52_BITS
+}
+
+/// Exact branchless conversion of an integer-valued `f64` in `[-2^51, 2^51)` to `i64` (auto-vectorizes).
+#[inline(always)]
+fn f64_to_i64_51(x: f64) -> i64 {
+    debug_assert!(x >= -F64_I51_LIMIT && x < F64_I51_LIMIT);
+    (x + F64_I51_MAGIC).to_bits().wrapping_sub(F64_I51_BITS) as i64
+}
+
+/// Exact branchless conversion of `u` in `[0, 2^52)` to `f64` (auto-vectorizes).
+#[inline(always)]
+fn u64_52_to_f64(u: u64) -> f64 {
+    debug_assert!(u < (1u64 << 52));
+    f64::from_bits(u | F64_U52_BITS) - F64_U52_MAGIC
+}
+
+/// Exact signed modular product in `[-0.51p, +0.51p]` for `|a| < 4p`, `|b| < p`, `p < 2^50`.
+#[inline(always)]
+fn fma_mul_signed(a: f64, b: f64, p: f64, inv_p: f64) -> f64 {
+    let h = a * b;
+    let l = a.mul_add(b, -h);
+    let q = (h * inv_p).round_ties_even();
+    (-q).mul_add(p, h) + l
+}
+
+/// Shoup signed modular product using precomputed `w_inv_p = w * inv_p` so `a * w_inv_p` runs in
+/// parallel with `a * w`. For `|a| <= 1.3p`, result lies strictly in `(-p, p)`.
+#[inline(always)]
+fn fma_mul_shoup(a: f64, w: f64, w_inv_p: f64, p: f64) -> f64 {
+    let h = a * w;
+    let q = (a * w_inv_p).round_ties_even();
+    let l = a.mul_add(w, -h);
+    (-q).mul_add(p, h) + l
+}
+
+/// Exact signed reduction of `|x| < 7.5p` into `[-0.51p, +0.51p]`.
+#[inline(always)]
+fn fma_reduce_signed(x: f64, p: f64, inv_p: f64) -> f64 {
+    let q = (x * inv_p).round_ties_even();
+    (-q).mul_add(p, x)
+}
+
+/// Canonicalize `r` in `(-p, p)` into `[0, p)`.
+#[inline(always)]
+fn fma_fix_neg(r: f64, p: f64) -> f64 {
+    if r < 0.0 { r + p } else { r }
+}
+
+/// Exact canonical reduction of `|x| < 7.5p` into `[0, p)`.
+#[inline(always)]
+fn fma_canon(x: f64, p: f64, inv_p: f64) -> f64 {
+    fma_fix_neg(fma_reduce_signed(x, p, inv_p), p)
+}
+
+#[inline(always)]
+fn ptrs_disjoint(a: *const f64, b: *const f64, n: usize) -> bool {
+    let aa = a as usize;
+    let bb = b as usize;
+    let bytes = n.saturating_mul(std::mem::size_of::<f64>());
+    aa.abs_diff(bb) >= bytes
+}
+
 // ============================================================================
 // Family 1: Reference Limb Kernels (6)
 // ============================================================================
 
 pub unsafe extern "C" fn ref_add_n(dst: *mut u64, a: *const u64, b: *const u64, n: u64) -> u64 {
     let len = n as usize;
-    let mut carry = 0u64;
-    for i in 0..len {
-        let av = unsafe { *a.add(i) };
-        let bv = unsafe { *b.add(i) };
-        let (s1, c1) = av.overflowing_add(bv);
-        let (s2, c2) = s1.overflowing_add(carry);
-        unsafe { *dst.add(i) = s2 };
-        carry = (c1 as u64) + (c2 as u64);
+    let mut carry = false;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let (s0, c0) = (*a.add(i)).carrying_add(*b.add(i), carry);
+            let (s1, c1) = (*a.add(i + 1)).carrying_add(*b.add(i + 1), c0);
+            let (s2, c2) = (*a.add(i + 2)).carrying_add(*b.add(i + 2), c1);
+            let (s3, c3) = (*a.add(i + 3)).carrying_add(*b.add(i + 3), c2);
+            let (s4, c4) = (*a.add(i + 4)).carrying_add(*b.add(i + 4), c3);
+            let (s5, c5) = (*a.add(i + 5)).carrying_add(*b.add(i + 5), c4);
+            let (s6, c6) = (*a.add(i + 6)).carrying_add(*b.add(i + 6), c5);
+            let (s7, c7) = (*a.add(i + 7)).carrying_add(*b.add(i + 7), c6);
+            *dst.add(i) = s0;
+            *dst.add(i + 1) = s1;
+            *dst.add(i + 2) = s2;
+            *dst.add(i + 3) = s3;
+            *dst.add(i + 4) = s4;
+            *dst.add(i + 5) = s5;
+            *dst.add(i + 6) = s6;
+            *dst.add(i + 7) = s7;
+            carry = c7;
+        }
+        i += 8;
     }
-    carry
+    while i < len {
+        unsafe {
+            let (s, c) = (*a.add(i)).carrying_add(*b.add(i), carry);
+            *dst.add(i) = s;
+            carry = c;
+        }
+        i += 1;
+    }
+    carry as u64
 }
 
 pub unsafe extern "C" fn ref_sub_n(dst: *mut u64, a: *const u64, b: *const u64, n: u64) -> u64 {
     let len = n as usize;
-    let mut borrow = 0u64;
-    for i in 0..len {
-        let av = unsafe { *a.add(i) };
-        let bv = unsafe { *b.add(i) };
-        let (d1, b1) = av.overflowing_sub(bv);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        unsafe { *dst.add(i) = d2 };
-        borrow = (b1 as u64) + (b2 as u64);
+    let mut borrow = false;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let (d0, b0) = (*a.add(i)).borrowing_sub(*b.add(i), borrow);
+            let (d1, b1) = (*a.add(i + 1)).borrowing_sub(*b.add(i + 1), b0);
+            let (d2, b2) = (*a.add(i + 2)).borrowing_sub(*b.add(i + 2), b1);
+            let (d3, b3) = (*a.add(i + 3)).borrowing_sub(*b.add(i + 3), b2);
+            let (d4, b4) = (*a.add(i + 4)).borrowing_sub(*b.add(i + 4), b3);
+            let (d5, b5) = (*a.add(i + 5)).borrowing_sub(*b.add(i + 5), b4);
+            let (d6, b6) = (*a.add(i + 6)).borrowing_sub(*b.add(i + 6), b5);
+            let (d7, b7) = (*a.add(i + 7)).borrowing_sub(*b.add(i + 7), b6);
+            *dst.add(i) = d0;
+            *dst.add(i + 1) = d1;
+            *dst.add(i + 2) = d2;
+            *dst.add(i + 3) = d3;
+            *dst.add(i + 4) = d4;
+            *dst.add(i + 5) = d5;
+            *dst.add(i + 6) = d6;
+            *dst.add(i + 7) = d7;
+            borrow = b7;
+        }
+        i += 8;
     }
-    borrow
+    while i < len {
+        unsafe {
+            let (d, b) = (*a.add(i)).borrowing_sub(*b.add(i), borrow);
+            *dst.add(i) = d;
+            borrow = b;
+        }
+        i += 1;
+    }
+    borrow as u64
 }
 
 pub unsafe extern "C" fn ref_mul_1(dst: *mut u64, a: *const u64, n: u64, m: u64) -> u64 {
     let len = n as usize;
     let mul = m as u128;
     let mut carry = 0u128;
-    for i in 0..len {
-        let av = unsafe { *a.add(i) } as u128;
-        let prod = av * mul + carry;
-        unsafe { *dst.add(i) = prod as u64 };
-        carry = prod >> 64;
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let p0 = (*a.add(i) as u128) * mul + carry;
+            *dst.add(i) = p0 as u64;
+            let p1 = (*a.add(i + 1) as u128) * mul + (p0 >> 64);
+            *dst.add(i + 1) = p1 as u64;
+            let p2 = (*a.add(i + 2) as u128) * mul + (p1 >> 64);
+            *dst.add(i + 2) = p2 as u64;
+            let p3 = (*a.add(i + 3) as u128) * mul + (p2 >> 64);
+            *dst.add(i + 3) = p3 as u64;
+            carry = p3 >> 64;
+        }
+        i += 4;
+    }
+    while i < len {
+        unsafe {
+            let prod = (*a.add(i) as u128) * mul + carry;
+            *dst.add(i) = prod as u64;
+            carry = prod >> 64;
+        }
+        i += 1;
     }
     carry as u64
 }
@@ -728,14 +864,54 @@ pub unsafe extern "C" fn ref_addmul_1(dst: *mut u64, a: *const u64, n: u64, m: u
     let len = n as usize;
     let mul = m as u128;
     let mut carry = 0u128;
-    for i in 0..len {
-        let av = unsafe { *a.add(i) } as u128;
-        let dv = unsafe { *dst.add(i) } as u128;
-        let prod = av * mul + dv + carry;
-        unsafe { *dst.add(i) = prod as u64 };
-        carry = prod >> 64;
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let p0 = (*a.add(i) as u128) * mul + (*dst.add(i) as u128) + carry;
+            *dst.add(i) = p0 as u64;
+            let p1 = (*a.add(i + 1) as u128) * mul + (*dst.add(i + 1) as u128) + (p0 >> 64);
+            *dst.add(i + 1) = p1 as u64;
+            let p2 = (*a.add(i + 2) as u128) * mul + (*dst.add(i + 2) as u128) + (p1 >> 64);
+            *dst.add(i + 2) = p2 as u64;
+            let p3 = (*a.add(i + 3) as u128) * mul + (*dst.add(i + 3) as u128) + (p2 >> 64);
+            *dst.add(i + 3) = p3 as u64;
+            carry = p3 >> 64;
+        }
+        i += 4;
+    }
+    while i < len {
+        unsafe {
+            let prod = (*a.add(i) as u128) * mul + (*dst.add(i) as u128) + carry;
+            *dst.add(i) = prod as u64;
+            carry = prod >> 64;
+        }
+        i += 1;
     }
     carry as u64
+}
+
+/// Accumulate `a[0..na] * (b0, b1)` into `dst[0..na+2]` with one pass and zero register spills.
+#[inline(always)]
+unsafe fn addmul_2_rows(dst: *mut u64, a: *const u64, na: usize, b0: u64, b1: u64) {
+    let (m0, m1) = (b0 as u128, b1 as u128);
+    let mut c0 = 0u128;
+    let mut c1 = 0u128;
+    unsafe {
+        let mut s0 = *dst as u128;
+        for i in 0..na {
+            let av = *a.add(i) as u128;
+            let p0 = av * m0 + s0 + c0;
+            *dst.add(i) = p0 as u64;
+            c0 = p0 >> 64;
+
+            let p1 = av * m1 + (*dst.add(i + 1) as u128) + c1;
+            s0 = p1 & 0xFFFF_FFFF_FFFF_FFFF;
+            c1 = p1 >> 64;
+        }
+        let f0 = s0 + c0;
+        *dst.add(na) = f0 as u64;
+        *dst.add(na + 1) = (c1 + (f0 >> 64)) as u64;
+    }
 }
 
 /// `dst[..na + nb] = a * b`. `lens` is `[na, nb, rows_max]`: the limbs of the two operands, and
@@ -748,17 +924,33 @@ pub unsafe extern "C" fn ref_mul_base(
     b: *const u64,
     lens: *const [u64; 3],
 ) {
-    let [na, nb, _rows_max] = unsafe { *lens };
-    let na = na as usize;
-    let nb = nb as usize;
+    let [na_raw, nb_raw, _rows_max] = unsafe { *lens };
+    let (a, na, b, nb) = if na_raw >= nb_raw {
+        (a, na_raw as usize, b, nb_raw as usize)
+    } else {
+        (b, nb_raw as usize, a, na_raw as usize)
+    };
     debug_assert!(na > 0 && nb > 0);
-    for i in 0..(na + nb) {
-        unsafe { *dst.add(i) = 0 };
+    unsafe {
+        std::ptr::write_bytes(dst, 0, na + nb);
     }
-    for j in 0..nb {
+    let mut j = 0usize;
+    if j < nb {
+        let c = unsafe { ref_mul_1(dst, a, na as u64, *b) };
+        unsafe { *dst.add(na) = c };
+        j = 1;
+    }
+    while j + 2 <= nb {
+        unsafe {
+            addmul_2_rows(dst.add(j), a, na, *b.add(j), *b.add(j + 1));
+        }
+        j += 2;
+    }
+    while j < nb {
         let bj = unsafe { *b.add(j) };
         let c = unsafe { ref_addmul_1(dst.add(j), a, na as u64, bj) };
         unsafe { *dst.add(j + na) = c };
+        j += 1;
     }
 }
 
@@ -767,31 +959,60 @@ pub unsafe extern "C" fn ref_sqr_base(dst: *mut u64, a: *const u64, n: u64, _row
     if len == 0 {
         return;
     }
-    for i in 0..(2 * len) {
-        unsafe { *dst.add(i) = 0 };
+    unsafe {
+        std::ptr::write_bytes(dst, 0, 2 * len);
     }
-    for i in 0..len {
-        let ai = unsafe { *a.add(i) };
-        if i + 1 < len {
-            let c = unsafe { ref_addmul_1(dst.add(2 * i + 1), a.add(i + 1), (len - 1 - i) as u64, ai) };
-            unsafe { *dst.add(i + len) = c };
+    // Accumulate off-diagonal upper triangle `a[i] * a[j]` (`i < j`) in spill-free 2-row strips.
+    let mut i = 0usize;
+    while i + 2 < len {
+        unsafe {
+            let a0 = *a.add(i);
+            let a1 = *a.add(i + 1);
+            // Single corner pair `(i, i + 1)` at offset `2*i + 1`.
+            let p01 = (a0 as u128) * (a1 as u128) + (*dst.add(2 * i + 1) as u128);
+            *dst.add(2 * i + 1) = p01 as u64;
+            let mut cy = (p01 >> 64) + (*dst.add(2 * i + 2) as u128);
+            *dst.add(2 * i + 2) = cy as u64;
+            let mut k = 2 * i + 3;
+            cy >>= 64;
+            while cy != 0 {
+                let s = (*dst.add(k) as u128) + cy;
+                *dst.add(k) = s as u64;
+                cy = s >> 64;
+                k += 1;
+            }
+            // Rectangular panel: `a[i..i+2] * a[i+2..len]` at offset `2*i + 2`.
+            let rem = len - (i + 2);
+            addmul_2_rows(dst.add(2 * i + 2), a.add(i + 2), rem, a0, a1);
         }
+        i += 2;
     }
+    while i + 1 < len {
+        let ai = unsafe { *a.add(i) };
+        let c = unsafe { ref_addmul_1(dst.add(2 * i + 1), a.add(i + 1), (len - 1 - i) as u64, ai) };
+        unsafe { *dst.add(i + len) = c };
+        i += 1;
+    }
+    // Fuse off-diagonal doubling (`<< 1`) with adding diagonal squares `a[i]^2` in one pass.
     let mut shift_carry = 0u64;
-    for i in 0..(2 * len) {
-        let v = unsafe { *dst.add(i) };
-        unsafe { *dst.add(i) = (v << 1) | shift_carry };
-        shift_carry = v >> 63;
-    }
-    let mut carry = 0u128;
+    let mut add_carry = 0u128;
     for i in 0..len {
-        let ai = unsafe { *a.add(i) } as u128;
-        let sq = ai * ai;
-        let lo = (sq as u64) as u128 + (unsafe { *dst.add(2 * i) } as u128) + carry;
-        unsafe { *dst.add(2 * i) = lo as u64 };
-        let hi = (sq >> 64) + (unsafe { *dst.add(2 * i + 1) } as u128) + (lo >> 64);
-        unsafe { *dst.add(2 * i + 1) = hi as u64 };
-        carry = hi >> 64;
+        unsafe {
+            let ai = *a.add(i) as u128;
+            let sq = ai * ai;
+            let v0 = *dst.add(2 * i);
+            let d0 = (v0 << 1) | shift_carry;
+            shift_carry = v0 >> 63;
+            let lo = (sq as u64) as u128 + (d0 as u128) + add_carry;
+            *dst.add(2 * i) = lo as u64;
+
+            let v1 = *dst.add(2 * i + 1);
+            let d1 = (v1 << 1) | shift_carry;
+            shift_carry = v1 >> 63;
+            let hi = (sq >> 64) + (d1 as u128) + (lo >> 64);
+            *dst.add(2 * i + 1) = hi as u64;
+            add_carry = hi >> 64;
+        }
     }
 }
 
@@ -800,19 +1021,110 @@ pub unsafe extern "C" fn ref_sqr_base(dst: *mut u64, a: *const u64, n: u64, _row
 // ============================================================================
 
 #[inline(always)]
-fn extract_bits_u64(limbs: &[u64], bit_pos: usize, width: usize) -> u64 {
-    debug_assert!(width > 0 && width <= 32);
-    let limb_idx = bit_pos >> 6;
-    if limb_idx >= limbs.len() {
+unsafe fn extract_raw_fft_bits(limbs: *const u64, in_len: usize, bit_pos: usize, mask: u64) -> i64 {
+    let total_bits = in_len * 64;
+    if bit_pos >= total_bits {
         return 0;
     }
-    let bit_off = bit_pos & 63;
-    let mask = (1u64 << width) - 1;
-    let mut val = limbs[limb_idx] >> bit_off;
-    if bit_off + width > 64 && limb_idx + 1 < limbs.len() {
-        val |= limbs[limb_idx + 1] << (64 - bit_off);
+    #[cfg(target_endian = "little")]
+    {
+        let byte_pos = bit_pos >> 3;
+        if byte_pos + 8 <= in_len * 8 {
+            let w = unsafe { std::ptr::read_unaligned((limbs as *const u8).add(byte_pos) as *const u64) };
+            return ((w >> (bit_pos & 7)) & mask) as i64;
+        }
     }
-    val & mask
+    let li = bit_pos >> 6;
+    let bo = bit_pos & 63;
+    let lo = unsafe { *limbs.add(li) };
+    let hi = if li + 1 < in_len { unsafe { *limbs.add(li + 1) } } else { 0 };
+    let pair = (lo as u128) | ((hi as u128) << 64);
+    (((pair >> bo) as u64) & mask) as i64
+}
+
+#[inline(always)]
+unsafe fn extract_balanced_chunk(
+    limbs: *const u64,
+    in_len: usize,
+    b: usize,
+    half: i64,
+    mask: u64,
+    bit_pos: &mut usize,
+    carry: &mut i64,
+    dst: &mut [i32],
+    unbalanced_last: bool,
+) {
+    let len = dst.len();
+    let bal_len = if unbalanced_last { len.saturating_sub(1) } else { len };
+    let total_bits = in_len * 64;
+    let mut bp = *bit_pos;
+    let mut c = *carry;
+    let mut k = 0usize;
+
+    #[cfg(target_endian = "little")]
+    {
+        let safe_bytes = in_len * 8;
+        let base_bytes = limbs as *const u8;
+        if bal_len > 0 && ((bp + (bal_len - 1) * b) >> 3) + 8 <= safe_bytes {
+            while k < bal_len {
+                let w = unsafe { std::ptr::read_unaligned(base_bytes.add(bp >> 3) as *const u64) };
+                let raw = ((w >> (bp & 7)) & mask) as i64;
+                bp += b;
+                let v = raw + c;
+                let ge = (v >= half) as i64;
+                c = ge;
+                dst[k] = (v - (ge << b)) as i32;
+                k += 1;
+            }
+        }
+    }
+    while k < bal_len && bp < total_bits {
+        let raw = unsafe { extract_raw_fft_bits(limbs, in_len, bp, mask) };
+        bp += b;
+        let v = raw + c;
+        let ge = (v >= half) as i64;
+        c = ge;
+        dst[k] = (v - (ge << b)) as i32;
+        k += 1;
+    }
+    if k < bal_len {
+        dst[k] = c as i32;
+        c = 0;
+        bp += b;
+        k += 1;
+        while k < bal_len {
+            dst[k] = 0;
+            bp += b;
+            k += 1;
+        }
+    }
+    if unbalanced_last && len > 0 {
+        let raw = unsafe { extract_raw_fft_bits(limbs, in_len, bp, mask) };
+        bp += b;
+        dst[len - 1] = (raw + c) as i32;
+        c = 0;
+    }
+    *bit_pos = bp;
+    *carry = c;
+}
+
+#[inline(always)]
+fn fft_convert_and_weight_chunk(re_i: &[i32], im_i: &[i32], w: &[f64], out: &mut [f64]) {
+    let len = re_i.len().min(im_i.len()).min(w.len() >> 1).min(out.len() >> 1);
+    let mut rf = [0.0f64; 256];
+    let mut if_ = [0.0f64; 256];
+    for k in 0..len {
+        rf[k] = re_i[k] as f64;
+        if_[k] = im_i[k] as f64;
+    }
+    for k in 0..len {
+        let wr = w[2 * k];
+        let wi = w[2 * k + 1];
+        let r = rf[k];
+        let i = if_[k];
+        out[2 * k] = r.mul_add(wr, -(i * wi));
+        out[2 * k + 1] = r.mul_add(wi, i * wr);
+    }
 }
 
 pub unsafe extern "C" fn ref_fft_split(
@@ -826,126 +1138,737 @@ pub unsafe extern "C" fn ref_fft_split(
     let n = cfg.n_complex as usize;
     let b = cfg.coeff_bits as usize;
     debug_assert!(n.is_power_of_two() && b > 0 && b <= 24 && b % 61 != 0);
+    if n == 0 {
+        return;
+    }
 
-    let limb_slice = if in_len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(limbs, in_len) }
-    };
-
-    let m_digits = 2 * n;
+    let out = unsafe { std::slice::from_raw_parts_mut(out_complex, 2 * n) };
+    let w = unsafe { std::slice::from_raw_parts(weights, 2 * n) };
     let half = 1i64 << (b - 1);
-    let base = 1i64 << b;
-    let mut digits = vec![0i64; m_digits];
-    let mut borrow_carry = 0i64;
+    let mask = (1u64 << b) - 1;
     let total_in_bits = in_len * 64;
-    for k in 0..m_digits {
-        let bit_pos = k * b;
-        let raw = if bit_pos < total_in_bits {
-            extract_bits_u64(limb_slice, bit_pos, b) as i64
-        } else {
-            0
-        };
-        let mut v = raw + borrow_carry;
-        if v >= half && k + 1 < m_digits {
-            v -= base;
-            borrow_carry = 1;
-        } else if v >= base && k + 1 < m_digits {
-            v -= base;
-            borrow_carry = 1;
-        } else {
-            borrow_carry = 0;
+
+    // Determine incoming balanced carry for the imaginary half (`digits[n]`) in O(1) expected time
+    // so both halves can be extracted, converted (`i32 -> f64`), and weighted in a single pass.
+    let mut c_im = 0i64;
+    if b == 1 {
+        let mut k = n.min(total_in_bits);
+        while k > 0 {
+            k -= 1;
+            if unsafe { extract_raw_fft_bits(limbs, in_len, k, mask) } != 0 {
+                c_im = 1;
+                break;
+            }
         }
-        digits[k] = v;
+    } else {
+        let mut k = n;
+        while k > 0 {
+            k -= 1;
+            let r = unsafe { extract_raw_fft_bits(limbs, in_len, k * b, mask) };
+            if r >= half {
+                c_im = 1;
+                break;
+            }
+            if r < half - 1 {
+                break;
+            }
+        }
     }
 
-    for j in 0..n {
-        let xr = digits[j] as f64;
-        let xi = digits[j + n] as f64;
-        let wr = unsafe { *weights.add(2 * j) };
-        let wi = unsafe { *weights.add(2 * j + 1) };
+    let mut c_re = 0i64;
+    let mut re_bp = 0usize;
+    let mut im_bp = n * b;
+    let mut re_i = [0i32; 256];
+    let mut im_i = [0i32; 256];
+    let mut base = 0usize;
+    while base < n {
+        let len = (n - base).min(256);
+        let is_last = base + len == n;
         unsafe {
-            *out_complex.add(2 * j) = xr.mul_add(wr, -(xi * wi));
-            *out_complex.add(2 * j + 1) = xr.mul_add(wi, xi * wr);
+            extract_balanced_chunk(
+                limbs, in_len, b, half, mask, &mut re_bp, &mut c_re, &mut re_i[..len], false,
+            );
+            extract_balanced_chunk(
+                limbs, in_len, b, half, mask, &mut im_bp, &mut c_im, &mut im_i[..len], is_last,
+            );
         }
+        fft_convert_and_weight_chunk(
+            &re_i[..len],
+            &im_i[..len],
+            &w[2 * base..2 * (base + len)],
+            &mut out[2 * base..2 * (base + len)],
+        );
+        base += len;
     }
+}
+
+/// Unit-stride split-complex radix-2 forward pass: zero shuffles, zero spills (auto-vectorizes).
+#[inline(always)]
+fn fft_fwd_r2_split(
+    r0: &mut [f64],
+    i0: &mut [f64],
+    r1: &mut [f64],
+    i1: &mut [f64],
+    wr: f64,
+    wi: f64,
+) {
+    let n = r0.len().min(i0.len()).min(r1.len()).min(i1.len());
+    for k in 0..n {
+        let (ur, ui, xr, xi) = (r0[k], i0[k], r1[k], i1[k]);
+        let vr = xr.mul_add(wr, -(xi * wi));
+        let vi = xr.mul_add(wi, xi * wr);
+        r0[k] = ur + vr;
+        i0[k] = ui + vi;
+        r1[k] = ur - vr;
+        i1[k] = ui - vi;
+    }
+}
+
+/// Unit-stride split-complex radix-4 forward pass with contiguous vector loads and zero shuffles.
+#[inline(always)]
+fn fft_fwd_r4_split(
+    r0: &mut [f64],
+    i0: &mut [f64],
+    r1: &mut [f64],
+    i1: &mut [f64],
+    r2: &mut [f64],
+    i2: &mut [f64],
+    r3: &mut [f64],
+    i3: &mut [f64],
+    w1r: f64,
+    w1i: f64,
+    w2r: f64,
+    w2i: f64,
+    w3r: f64,
+    w3i: f64,
+) {
+    let n = r0
+        .len()
+        .min(i0.len())
+        .min(r1.len())
+        .min(i1.len())
+        .min(r2.len())
+        .min(i2.len())
+        .min(r3.len())
+        .min(i3.len());
+    for k in 0..n {
+        let (a0r, a0i) = (r0[k], i0[k]);
+        let (a1r, a1i) = (r1[k], i1[k]);
+        let (a2r, a2i) = (r2[k], i2[k]);
+        let (a3r, a3i) = (r3[k], i3[k]);
+        let t2r = a2r.mul_add(w1r, -(a2i * w1i));
+        let t2i = a2r.mul_add(w1i, a2i * w1r);
+        let t3r = a3r.mul_add(w1r, -(a3i * w1i));
+        let t3i = a3r.mul_add(w1i, a3i * w1r);
+        let (u0r, u0i) = (a0r + t2r, a0i + t2i);
+        let (u2r, u2i) = (a0r - t2r, a0i - t2i);
+        let (u1r, u1i) = (a1r + t3r, a1i + t3i);
+        let (u3r, u3i) = (a1r - t3r, a1i - t3i);
+        let v1r = u1r.mul_add(w2r, -(u1i * w2i));
+        let v1i = u1r.mul_add(w2i, u1i * w2r);
+        let v3r = u3r.mul_add(w3r, -(u3i * w3i));
+        let v3i = u3r.mul_add(w3i, u3i * w3r);
+        r0[k] = u0r + v1r;
+        i0[k] = u0i + v1i;
+        r1[k] = u0r - v1r;
+        i1[k] = u0i - v1i;
+        r2[k] = u2r + v3r;
+        i2[k] = u2i + v3i;
+        r3[k] = u2r - v3r;
+        i3[k] = u2i - v3i;
+    }
+}
+
+#[inline(always)]
+fn fft_deinterleave(src: &[f64], re: &mut [f64], im: &mut [f64]) {
+    let n = re.len().min(im.len()).min(src.len() >> 1);
+    for k in 0..n {
+        re[k] = src[2 * k];
+        im[k] = src[2 * k + 1];
+    }
+}
+
+#[inline(always)]
+fn fft_reinterleave(re: &[f64], im: &[f64], dst: &mut [f64]) {
+    let n = re.len().min(im.len()).min(dst.len() >> 1);
+    for k in 0..n {
+        dst[2 * k] = re[k];
+        dst[2 * k + 1] = im[k];
+    }
+}
+
+/// Chunked split-complex outer radix-2 forward pass on interleaved memory (`n > l1_cap`).
+#[inline(always)]
+fn fft_fwd_r2_outer(s0: &mut [f64], s1: &mut [f64], wr: f64, wi: f64) {
+    const CH: usize = 64;
+    let n_c = (s0.len().min(s1.len())) >> 1;
+    let mut r0 = [0.0f64; CH];
+    let mut i0 = [0.0f64; CH];
+    let mut r1 = [0.0f64; CH];
+    let mut i1 = [0.0f64; CH];
+    let mut off = 0usize;
+    while off < n_c {
+        let len = (n_c - off).min(CH);
+        let base = off * 2;
+        fft_deinterleave(&s0[base..base + 2 * len], &mut r0[..len], &mut i0[..len]);
+        fft_deinterleave(&s1[base..base + 2 * len], &mut r1[..len], &mut i1[..len]);
+        fft_fwd_r2_split(&mut r0[..len], &mut i0[..len], &mut r1[..len], &mut i1[..len], wr, wi);
+        fft_reinterleave(&r0[..len], &i0[..len], &mut s0[base..base + 2 * len]);
+        fft_reinterleave(&r1[..len], &i1[..len], &mut s1[base..base + 2 * len]);
+        off += len;
+    }
+}
+
+/// Chunked split-complex outer radix-4 forward pass on interleaved memory (`n > l1_cap`).
+#[inline(always)]
+fn fft_fwd_r4_outer(buf: &mut [f64], tw: &[f64], node: usize) {
+    const CH: usize = 64;
+    let q2 = buf.len() >> 2;
+    let q = q2 >> 1;
+    let (s0, rest) = buf.split_at_mut(q2);
+    let (s1, rest) = rest.split_at_mut(q2);
+    let (s2, s3) = rest.split_at_mut(q2);
+    let (w1r, w1i, w2r, w2i, w3r, w3i) = unsafe {
+        (
+            *tw.get_unchecked(2 * node),
+            *tw.get_unchecked(2 * node + 1),
+            *tw.get_unchecked(4 * node),
+            *tw.get_unchecked(4 * node + 1),
+            *tw.get_unchecked(4 * node + 2),
+            *tw.get_unchecked(4 * node + 3),
+        )
+    };
+    let mut r0 = [0.0f64; CH];
+    let mut i0 = [0.0f64; CH];
+    let mut r1 = [0.0f64; CH];
+    let mut i1 = [0.0f64; CH];
+    let mut r2 = [0.0f64; CH];
+    let mut i2 = [0.0f64; CH];
+    let mut r3 = [0.0f64; CH];
+    let mut i3 = [0.0f64; CH];
+    let mut off = 0usize;
+    while off < q {
+        let len = (q - off).min(CH);
+        let base = off * 2;
+        fft_deinterleave(&s0[base..base + 2 * len], &mut r0[..len], &mut i0[..len]);
+        fft_deinterleave(&s1[base..base + 2 * len], &mut r1[..len], &mut i1[..len]);
+        fft_deinterleave(&s2[base..base + 2 * len], &mut r2[..len], &mut i2[..len]);
+        fft_deinterleave(&s3[base..base + 2 * len], &mut r3[..len], &mut i3[..len]);
+        fft_fwd_r4_split(
+            &mut r0[..len],
+            &mut i0[..len],
+            &mut r1[..len],
+            &mut i1[..len],
+            &mut r2[..len],
+            &mut i2[..len],
+            &mut r3[..len],
+            &mut i3[..len],
+            w1r,
+            w1i,
+            w2r,
+            w2i,
+            w3r,
+            w3i,
+        );
+        fft_reinterleave(&r0[..len], &i0[..len], &mut s0[base..base + 2 * len]);
+        fft_reinterleave(&r1[..len], &i1[..len], &mut s1[base..base + 2 * len]);
+        fft_reinterleave(&r2[..len], &i2[..len], &mut s2[base..base + 2 * len]);
+        fft_reinterleave(&r3[..len], &i3[..len], &mut s3[base..base + 2 * len]);
+        off += len;
+    }
+}
+
+/// L1-resident forward FFT (`sub_n <= CAP` complex): deinterleave once into split-complex
+/// `re`/`im`, run all radix-4 passes at unit stride with zero shuffles/spills, then reinterleave.
+#[inline(never)]
+fn fft_fwd_l1_iter<const CAP: usize>(buf: &mut [f64], tw: &[f64], node: usize) {
+    let sub_n = buf.len() >> 1;
+    debug_assert!(sub_n <= CAP && sub_n >= 4 && (sub_n.ilog2() & 1) == 0);
+    let mut re = [0.0f64; CAP];
+    let mut im = [0.0f64; CAP];
+    let re = &mut re[..sub_n];
+    let im = &mut im[..sub_n];
+    fft_deinterleave(buf, re, im);
+
+    let mut b_loc = 1usize;
+    let mut step = sub_n;
+    while step > 4 {
+        let q = step >> 2;
+        for j in 0..b_loc {
+            let off = j * step;
+            let nd = node * b_loc + j;
+            let (w1r, w1i, w2r, w2i, w3r, w3i) = unsafe {
+                (
+                    *tw.get_unchecked(2 * nd),
+                    *tw.get_unchecked(2 * nd + 1),
+                    *tw.get_unchecked(4 * nd),
+                    *tw.get_unchecked(4 * nd + 1),
+                    *tw.get_unchecked(4 * nd + 2),
+                    *tw.get_unchecked(4 * nd + 3),
+                )
+            };
+            let (r0, rr) = re[off..off + step].split_at_mut(q);
+            let (r1, rr) = rr.split_at_mut(q);
+            let (r2, r3) = rr.split_at_mut(q);
+            let (i0, ir) = im[off..off + step].split_at_mut(q);
+            let (i1, ir) = ir.split_at_mut(q);
+            let (i2, i3) = ir.split_at_mut(q);
+            fft_fwd_r4_split(r0, i0, r1, i1, r2, i2, r3, i3, w1r, w1i, w2r, w2i, w3r, w3i);
+        }
+        b_loc <<= 2;
+        step >>= 2;
+    }
+
+    // Terminal radix-4 pass (`step == 4`) across contiguous 4-element blocks (auto-vectorizes).
+    let base_node = node * b_loc;
+    for j in 0..b_loc {
+        let off = j * 4;
+        let nd = base_node + j;
+        let (w1r, w1i, w2r, w2i, w3r, w3i) = unsafe {
+            (
+                *tw.get_unchecked(2 * nd),
+                *tw.get_unchecked(2 * nd + 1),
+                *tw.get_unchecked(4 * nd),
+                *tw.get_unchecked(4 * nd + 1),
+                *tw.get_unchecked(4 * nd + 2),
+                *tw.get_unchecked(4 * nd + 3),
+            )
+        };
+        let (a0r, a1r, a2r, a3r) = (re[off], re[off + 1], re[off + 2], re[off + 3]);
+        let (a0i, a1i, a2i, a3i) = (im[off], im[off + 1], im[off + 2], im[off + 3]);
+        let t2r = a2r.mul_add(w1r, -(a2i * w1i));
+        let t2i = a2r.mul_add(w1i, a2i * w1r);
+        let t3r = a3r.mul_add(w1r, -(a3i * w1i));
+        let t3i = a3r.mul_add(w1i, a3i * w1r);
+        let (u0r, u0i) = (a0r + t2r, a0i + t2i);
+        let (u2r, u2i) = (a0r - t2r, a0i - t2i);
+        let (u1r, u1i) = (a1r + t3r, a1i + t3i);
+        let (u3r, u3i) = (a1r - t3r, a1i - t3i);
+        let v1r = u1r.mul_add(w2r, -(u1i * w2i));
+        let v1i = u1r.mul_add(w2i, u1i * w2r);
+        let v3r = u3r.mul_add(w3r, -(u3i * w3i));
+        let v3i = u3r.mul_add(w3i, u3i * w3r);
+        re[off] = u0r + v1r;
+        im[off] = u0i + v1i;
+        re[off + 1] = u0r - v1r;
+        im[off + 1] = u0i - v1i;
+        re[off + 2] = u2r + v3r;
+        im[off + 2] = u2i + v3i;
+        re[off + 3] = u2r - v3r;
+        im[off + 3] = u2i - v3i;
+    }
+
+    fft_reinterleave(re, im, buf);
+}
+
+fn fft_fwd_rec(buf: &mut [f64], tw: &[f64], node: usize, l1_cap: usize) {
+    let n = buf.len() >> 1;
+    if n <= 1 {
+        return;
+    }
+    if n == 2 {
+        let (wr, wi) = unsafe { (*tw.get_unchecked(2 * node), *tw.get_unchecked(2 * node + 1)) };
+        let (ur, ui, xr, xi) = (buf[0], buf[1], buf[2], buf[3]);
+        let vr = xr.mul_add(wr, -(xi * wi));
+        let vi = xr.mul_add(wi, xi * wr);
+        buf[0] = ur + vr;
+        buf[1] = ui + vi;
+        buf[2] = ur - vr;
+        buf[3] = ui - vi;
+        return;
+    }
+    if (n.ilog2() & 1) != 0 {
+        let (wr, wi) = unsafe { (*tw.get_unchecked(2 * node), *tw.get_unchecked(2 * node + 1)) };
+        let half = buf.len() >> 1;
+        let (lo, hi) = buf.split_at_mut(half);
+        fft_fwd_r2_outer(lo, hi, wr, wi);
+        fft_fwd_rec(lo, tw, 2 * node, l1_cap);
+        fft_fwd_rec(hi, tw, 2 * node + 1, l1_cap);
+        return;
+    }
+    if n <= l1_cap {
+        if n <= 1024 {
+            fft_fwd_l1_iter::<1024>(buf, tw, node);
+        } else {
+            fft_fwd_l1_iter::<4096>(buf, tw, node);
+        }
+        return;
+    }
+    fft_fwd_r4_outer(buf, tw, node);
+    let q2 = buf.len() >> 2;
+    let (s0, rest) = buf.split_at_mut(q2);
+    let (s1, rest) = rest.split_at_mut(q2);
+    let (s2, s3) = rest.split_at_mut(q2);
+    let c = 4 * node;
+    fft_fwd_rec(s0, tw, c, l1_cap);
+    fft_fwd_rec(s1, tw, c + 1, l1_cap);
+    fft_fwd_rec(s2, tw, c + 2, l1_cap);
+    fft_fwd_rec(s3, tw, c + 3, l1_cap);
 }
 
 pub unsafe extern "C" fn ref_fft_fwd(
     buf: *mut f64,
     twiddles: *const f64,
     n_complex: u64,
-    _l1_sub_n: u64,
+    l1_sub_n: u64,
 ) {
     let n = n_complex as usize;
     debug_assert!(n.is_power_of_two());
-    let mut b_blocks = 1usize;
-    let mut m = n >> 1;
-    while m >= 1 {
-        for j in 0..b_blocks {
-            let wr = unsafe { *twiddles.add(2 * (b_blocks + j)) };
-            let wi = unsafe { *twiddles.add(2 * (b_blocks + j) + 1) };
-            let base = j * 2 * m;
-            for i in 0..m {
-                let i0 = 2 * (base + i);
-                let i1 = 2 * (base + m + i);
-                let ur = unsafe { *buf.add(i0) };
-                let ui = unsafe { *buf.add(i0 + 1) };
-                let xr = unsafe { *buf.add(i1) };
-                let xi = unsafe { *buf.add(i1 + 1) };
-                let vr = xr.mul_add(wr, -(xi * wi));
-                let vi = xr.mul_add(wi, xi * wr);
-                unsafe {
-                    *buf.add(i0) = ur + vr;
-                    *buf.add(i0 + 1) = ui + vi;
-                    *buf.add(i1) = ur - vr;
-                    *buf.add(i1 + 1) = ui - vi;
-                }
-            }
-        }
-        b_blocks <<= 1;
-        m >>= 1;
+    if n <= 1 {
+        return;
     }
+    let l1_cap = if l1_sub_n == u64::MAX {
+        1024usize
+    } else {
+        (l1_sub_n as usize).clamp(16, 4096)
+    };
+    let b = unsafe { std::slice::from_raw_parts_mut(buf, 2 * n) };
+    let tw = unsafe { std::slice::from_raw_parts(twiddles, 2 * n) };
+    fft_fwd_rec(b, tw, 1, l1_cap);
+}
+
+#[inline(always)]
+fn fft_inv_r2_split(
+    r0: &mut [f64],
+    i0: &mut [f64],
+    r1: &mut [f64],
+    i1: &mut [f64],
+    wr: f64,
+    wi: f64,
+    scale: f64,
+) {
+    let n = r0.len().min(i0.len()).min(r1.len()).min(i1.len());
+    if scale == 1.0 {
+        for k in 0..n {
+            let (ur, ui, vr, vi) = (r0[k], i0[k], r1[k], i1[k]);
+            let (dr, di) = (ur - vr, ui - vi);
+            r0[k] = ur + vr;
+            i0[k] = ui + vi;
+            r1[k] = dr.mul_add(wr, -(di * wi));
+            i1[k] = dr.mul_add(wi, di * wr);
+        }
+    } else {
+        let (swr, swi) = (wr * scale, wi * scale);
+        for k in 0..n {
+            let (ur, ui, vr, vi) = (r0[k], i0[k], r1[k], i1[k]);
+            let (dr, di) = (ur - vr, ui - vi);
+            r0[k] = (ur + vr) * scale;
+            i0[k] = (ui + vi) * scale;
+            r1[k] = dr.mul_add(swr, -(di * swi));
+            i1[k] = dr.mul_add(swi, di * swr);
+        }
+    }
+}
+
+#[inline(always)]
+fn fft_inv_r4_split(
+    r0: &mut [f64],
+    i0: &mut [f64],
+    r1: &mut [f64],
+    i1: &mut [f64],
+    r2: &mut [f64],
+    i2: &mut [f64],
+    r3: &mut [f64],
+    i3: &mut [f64],
+    w1r: f64,
+    w1i: f64,
+    w2r: f64,
+    w2i: f64,
+    w3r: f64,
+    w3i: f64,
+    scale: f64,
+) {
+    let n = r0
+        .len()
+        .min(i0.len())
+        .min(r1.len())
+        .min(i1.len())
+        .min(r2.len())
+        .min(i2.len())
+        .min(r3.len())
+        .min(i3.len());
+    if scale == 1.0 {
+        for k in 0..n {
+            let (a0r, a0i) = (r0[k], i0[k]);
+            let (a1r, a1i) = (r1[k], i1[k]);
+            let (a2r, a2i) = (r2[k], i2[k]);
+            let (a3r, a3i) = (r3[k], i3[k]);
+            let (u0r, u0i) = (a0r + a1r, a0i + a1i);
+            let (d1r, d1i) = (a0r - a1r, a0i - a1i);
+            let u1r = d1r.mul_add(w2r, -(d1i * w2i));
+            let u1i = d1r.mul_add(w2i, d1i * w2r);
+            let (u2r, u2i) = (a2r + a3r, a2i + a3i);
+            let (d3r, d3i) = (a2r - a3r, a2i - a3i);
+            let u3r = d3r.mul_add(w3r, -(d3i * w3i));
+            let u3i = d3r.mul_add(w3i, d3i * w3r);
+            let (x2r, x2i) = (u0r - u2r, u0i - u2i);
+            let (x3r, x3i) = (u1r - u3r, u1i - u3i);
+            r0[k] = u0r + u2r;
+            i0[k] = u0i + u2i;
+            r1[k] = u1r + u3r;
+            i1[k] = u1i + u3i;
+            r2[k] = x2r.mul_add(w1r, -(x2i * w1i));
+            i2[k] = x2r.mul_add(w1i, x2i * w1r);
+            r3[k] = x3r.mul_add(w1r, -(x3i * w1i));
+            i3[k] = x3r.mul_add(w1i, x3i * w1r);
+        }
+    } else {
+        let (sw1r, sw1i) = (w1r * scale, w1i * scale);
+        for k in 0..n {
+            let (a0r, a0i) = (r0[k], i0[k]);
+            let (a1r, a1i) = (r1[k], i1[k]);
+            let (a2r, a2i) = (r2[k], i2[k]);
+            let (a3r, a3i) = (r3[k], i3[k]);
+            let (u0r, u0i) = (a0r + a1r, a0i + a1i);
+            let (d1r, d1i) = (a0r - a1r, a0i - a1i);
+            let u1r = d1r.mul_add(w2r, -(d1i * w2i));
+            let u1i = d1r.mul_add(w2i, d1i * w2r);
+            let (u2r, u2i) = (a2r + a3r, a2i + a3i);
+            let (d3r, d3i) = (a2r - a3r, a2i - a3i);
+            let u3r = d3r.mul_add(w3r, -(d3i * w3i));
+            let u3i = d3r.mul_add(w3i, d3i * w3r);
+            let (x2r, x2i) = (u0r - u2r, u0i - u2i);
+            let (x3r, x3i) = (u1r - u3r, u1i - u3i);
+            r0[k] = (u0r + u2r) * scale;
+            i0[k] = (u0i + u2i) * scale;
+            r1[k] = (u1r + u3r) * scale;
+            i1[k] = (u1i + u3i) * scale;
+            r2[k] = x2r.mul_add(sw1r, -(x2i * sw1i));
+            i2[k] = x2r.mul_add(sw1i, x2i * sw1r);
+            r3[k] = x3r.mul_add(sw1r, -(x3i * sw1i));
+            i3[k] = x3r.mul_add(sw1i, x3i * sw1r);
+        }
+    }
+}
+
+#[inline(always)]
+fn fft_inv_r2_outer(s0: &mut [f64], s1: &mut [f64], wr: f64, wi: f64, scale: f64) {
+    const CH: usize = 64;
+    let n_c = (s0.len().min(s1.len())) >> 1;
+    let mut r0 = [0.0f64; CH];
+    let mut i0 = [0.0f64; CH];
+    let mut r1 = [0.0f64; CH];
+    let mut i1 = [0.0f64; CH];
+    let mut off = 0usize;
+    while off < n_c {
+        let len = (n_c - off).min(CH);
+        let base = off * 2;
+        fft_deinterleave(&s0[base..base + 2 * len], &mut r0[..len], &mut i0[..len]);
+        fft_deinterleave(&s1[base..base + 2 * len], &mut r1[..len], &mut i1[..len]);
+        fft_inv_r2_split(&mut r0[..len], &mut i0[..len], &mut r1[..len], &mut i1[..len], wr, wi, scale);
+        fft_reinterleave(&r0[..len], &i0[..len], &mut s0[base..base + 2 * len]);
+        fft_reinterleave(&r1[..len], &i1[..len], &mut s1[base..base + 2 * len]);
+        off += len;
+    }
+}
+
+#[inline(always)]
+fn fft_inv_r4_outer(buf: &mut [f64], inv_tw: &[f64], node: usize, scale: f64) {
+    const CH: usize = 64;
+    let q2 = buf.len() >> 2;
+    let q = q2 >> 1;
+    let (s0, rest) = buf.split_at_mut(q2);
+    let (s1, rest) = rest.split_at_mut(q2);
+    let (s2, s3) = rest.split_at_mut(q2);
+    let (w1r, w1i, w2r, w2i, w3r, w3i) = unsafe {
+        (
+            *inv_tw.get_unchecked(2 * node),
+            *inv_tw.get_unchecked(2 * node + 1),
+            *inv_tw.get_unchecked(4 * node),
+            *inv_tw.get_unchecked(4 * node + 1),
+            *inv_tw.get_unchecked(4 * node + 2),
+            *inv_tw.get_unchecked(4 * node + 3),
+        )
+    };
+    let mut r0 = [0.0f64; CH];
+    let mut i0 = [0.0f64; CH];
+    let mut r1 = [0.0f64; CH];
+    let mut i1 = [0.0f64; CH];
+    let mut r2 = [0.0f64; CH];
+    let mut i2 = [0.0f64; CH];
+    let mut r3 = [0.0f64; CH];
+    let mut i3 = [0.0f64; CH];
+    let mut off = 0usize;
+    while off < q {
+        let len = (q - off).min(CH);
+        let base = off * 2;
+        fft_deinterleave(&s0[base..base + 2 * len], &mut r0[..len], &mut i0[..len]);
+        fft_deinterleave(&s1[base..base + 2 * len], &mut r1[..len], &mut i1[..len]);
+        fft_deinterleave(&s2[base..base + 2 * len], &mut r2[..len], &mut i2[..len]);
+        fft_deinterleave(&s3[base..base + 2 * len], &mut r3[..len], &mut i3[..len]);
+        fft_inv_r4_split(
+            &mut r0[..len],
+            &mut i0[..len],
+            &mut r1[..len],
+            &mut i1[..len],
+            &mut r2[..len],
+            &mut i2[..len],
+            &mut r3[..len],
+            &mut i3[..len],
+            w1r,
+            w1i,
+            w2r,
+            w2i,
+            w3r,
+            w3i,
+            scale,
+        );
+        fft_reinterleave(&r0[..len], &i0[..len], &mut s0[base..base + 2 * len]);
+        fft_reinterleave(&r1[..len], &i1[..len], &mut s1[base..base + 2 * len]);
+        fft_reinterleave(&r2[..len], &i2[..len], &mut s2[base..base + 2 * len]);
+        fft_reinterleave(&r3[..len], &i3[..len], &mut s3[base..base + 2 * len]);
+        off += len;
+    }
+}
+
+#[inline(never)]
+fn fft_inv_l1_iter<const CAP: usize>(buf: &mut [f64], inv_tw: &[f64], node: usize, scale: f64) {
+    let sub_n = buf.len() >> 1;
+    debug_assert!(sub_n <= CAP && sub_n >= 4 && (sub_n.ilog2() & 1) == 0);
+    let mut re = [0.0f64; CAP];
+    let mut im = [0.0f64; CAP];
+    let re = &mut re[..sub_n];
+    let im = &mut im[..sub_n];
+    fft_deinterleave(buf, re, im);
+
+    let b4 = sub_n >> 2;
+    let base_node = node * b4;
+    let sc4 = if sub_n == 4 { scale } else { 1.0 };
+    for j in 0..b4 {
+        let off = j * 4;
+        let nd = base_node + j;
+        let (w1r, w1i, w2r, w2i, w3r, w3i) = unsafe {
+            (
+                *inv_tw.get_unchecked(2 * nd) * sc4,
+                *inv_tw.get_unchecked(2 * nd + 1) * sc4,
+                *inv_tw.get_unchecked(4 * nd),
+                *inv_tw.get_unchecked(4 * nd + 1),
+                *inv_tw.get_unchecked(4 * nd + 2),
+                *inv_tw.get_unchecked(4 * nd + 3),
+            )
+        };
+        let (a0r, a1r, a2r, a3r) = (re[off], re[off + 1], re[off + 2], re[off + 3]);
+        let (a0i, a1i, a2i, a3i) = (im[off], im[off + 1], im[off + 2], im[off + 3]);
+        let (u0r, u0i) = (a0r + a1r, a0i + a1i);
+        let (d1r, d1i) = (a0r - a1r, a0i - a1i);
+        let u1r = d1r.mul_add(w2r, -(d1i * w2i));
+        let u1i = d1r.mul_add(w2i, d1i * w2r);
+        let (u2r, u2i) = (a2r + a3r, a2i + a3i);
+        let (d3r, d3i) = (a2r - a3r, a2i - a3i);
+        let u3r = d3r.mul_add(w3r, -(d3i * w3i));
+        let u3i = d3r.mul_add(w3i, d3i * w3r);
+        let (x2r, x2i) = (u0r - u2r, u0i - u2i);
+        let (x3r, x3i) = (u1r - u3r, u1i - u3i);
+        re[off] = (u0r + u2r) * sc4;
+        im[off] = (u0i + u2i) * sc4;
+        re[off + 1] = (u1r + u3r) * sc4;
+        im[off + 1] = (u1i + u3i) * sc4;
+        re[off + 2] = x2r.mul_add(w1r, -(x2i * w1i));
+        im[off + 2] = x2r.mul_add(w1i, x2i * w1r);
+        re[off + 3] = x3r.mul_add(w1r, -(x3i * w1i));
+        im[off + 3] = x3r.mul_add(w1i, x3i * w1r);
+    }
+
+    let mut step = 16usize;
+    while step <= sub_n {
+        let b_loc = sub_n / step;
+        let q = step >> 2;
+        let sc = if step == sub_n { scale } else { 1.0 };
+        for j in 0..b_loc {
+            let off = j * step;
+            let nd = node * b_loc + j;
+            let (w1r, w1i, w2r, w2i, w3r, w3i) = unsafe {
+                (
+                    *inv_tw.get_unchecked(2 * nd),
+                    *inv_tw.get_unchecked(2 * nd + 1),
+                    *inv_tw.get_unchecked(4 * nd),
+                    *inv_tw.get_unchecked(4 * nd + 1),
+                    *inv_tw.get_unchecked(4 * nd + 2),
+                    *inv_tw.get_unchecked(4 * nd + 3),
+                )
+            };
+            let (r0, rr) = re[off..off + step].split_at_mut(q);
+            let (r1, rr) = rr.split_at_mut(q);
+            let (r2, r3) = rr.split_at_mut(q);
+            let (i0, ir) = im[off..off + step].split_at_mut(q);
+            let (i1, ir) = ir.split_at_mut(q);
+            let (i2, i3) = ir.split_at_mut(q);
+            fft_inv_r4_split(r0, i0, r1, i1, r2, i2, r3, i3, w1r, w1i, w2r, w2i, w3r, w3i, sc);
+        }
+        step <<= 2;
+    }
+
+    fft_reinterleave(re, im, buf);
+}
+
+fn fft_inv_rec(buf: &mut [f64], inv_tw: &[f64], node: usize, scale: f64, l1_cap: usize) {
+    let n = buf.len() >> 1;
+    if n <= 1 {
+        if scale != 1.0 && n == 1 {
+            buf[0] *= scale;
+            buf[1] *= scale;
+        }
+        return;
+    }
+    if n == 2 {
+        let (wr, wi) = unsafe { (*inv_tw.get_unchecked(2 * node), *inv_tw.get_unchecked(2 * node + 1)) };
+        let (swr, swi) = (wr * scale, wi * scale);
+        let (ur, ui, vr, vi) = (buf[0], buf[1], buf[2], buf[3]);
+        let (dr, di) = (ur - vr, ui - vi);
+        buf[0] = (ur + vr) * scale;
+        buf[1] = (ui + vi) * scale;
+        buf[2] = dr.mul_add(swr, -(di * swi));
+        buf[3] = dr.mul_add(swi, di * swr);
+        return;
+    }
+    if (n.ilog2() & 1) != 0 {
+        let half = buf.len() >> 1;
+        let (lo, hi) = buf.split_at_mut(half);
+        fft_inv_rec(lo, inv_tw, 2 * node, 1.0, l1_cap);
+        fft_inv_rec(hi, inv_tw, 2 * node + 1, 1.0, l1_cap);
+        let (wr, wi) = unsafe { (*inv_tw.get_unchecked(2 * node), *inv_tw.get_unchecked(2 * node + 1)) };
+        fft_inv_r2_outer(lo, hi, wr, wi, scale);
+        return;
+    }
+    if n <= l1_cap {
+        if n <= 1024 {
+            fft_inv_l1_iter::<1024>(buf, inv_tw, node, scale);
+        } else {
+            fft_inv_l1_iter::<4096>(buf, inv_tw, node, scale);
+        }
+        return;
+    }
+    let q2 = buf.len() >> 2;
+    let (s0, rest) = buf.split_at_mut(q2);
+    let (s1, rest) = rest.split_at_mut(q2);
+    let (s2, s3) = rest.split_at_mut(q2);
+    let c = 4 * node;
+    fft_inv_rec(s0, inv_tw, c, 1.0, l1_cap);
+    fft_inv_rec(s1, inv_tw, c + 1, 1.0, l1_cap);
+    fft_inv_rec(s2, inv_tw, c + 2, 1.0, l1_cap);
+    fft_inv_rec(s3, inv_tw, c + 3, 1.0, l1_cap);
+    fft_inv_r4_outer(buf, inv_tw, node, scale);
 }
 
 pub unsafe extern "C" fn ref_fft_inv(
     buf: *mut f64,
     inv_twiddles: *const f64,
     n_complex: u64,
-    _l1_sub_n: u64,
+    l1_sub_n: u64,
 ) {
     let n = n_complex as usize;
     debug_assert!(n.is_power_of_two());
-    let mut m = 1usize;
-    while m < n {
-        let b_blocks = n / (2 * m);
-        for j in 0..b_blocks {
-            let wr = unsafe { *inv_twiddles.add(2 * (b_blocks + j)) };
-            let wi = unsafe { *inv_twiddles.add(2 * (b_blocks + j) + 1) };
-            let base = j * 2 * m;
-            for i in 0..m {
-                let i0 = 2 * (base + i);
-                let i1 = 2 * (base + m + i);
-                let ur = unsafe { *buf.add(i0) };
-                let ui = unsafe { *buf.add(i0 + 1) };
-                let vr = unsafe { *buf.add(i1) };
-                let vi = unsafe { *buf.add(i1 + 1) };
-                let dr = ur - vr;
-                let di = ui - vi;
-                unsafe {
-                    *buf.add(i0) = ur + vr;
-                    *buf.add(i0 + 1) = ui + vi;
-                    *buf.add(i1) = dr.mul_add(wr, -(di * wi));
-                    *buf.add(i1 + 1) = dr.mul_add(wi, di * wr);
-                }
-            }
-        }
-        m <<= 1;
+    if n == 0 {
+        return;
     }
-    let scale = 1.0 / (n as f64);
-    for i in 0..(2 * n) {
-        unsafe { *buf.add(i) *= scale };
-    }
+    let l1_cap = if l1_sub_n == u64::MAX {
+        1024usize
+    } else {
+        (l1_sub_n as usize).clamp(16, 4096)
+    };
+    let b = unsafe { std::slice::from_raw_parts_mut(buf, 2 * n) };
+    let itw = unsafe { std::slice::from_raw_parts(inv_twiddles, 2 * n) };
+    fft_inv_rec(b, itw, 1, 1.0 / (n as f64), l1_cap);
 }
 
 pub unsafe extern "C" fn ref_fft_pmul(
@@ -954,15 +1877,51 @@ pub unsafe extern "C" fn ref_fft_pmul(
     b: *const f64,
     n_complex: u64,
 ) {
-    let n = n_complex as usize;
-    for j in 0..n {
-        let ar = unsafe { *a.add(2 * j) };
-        let ai = unsafe { *a.add(2 * j + 1) };
-        let br = unsafe { *b.add(2 * j) };
-        let bi = unsafe { *b.add(2 * j + 1) };
-        unsafe {
-            *dst.add(2 * j) = ar.mul_add(br, -(ai * bi));
-            *dst.add(2 * j + 1) = ar.mul_add(bi, ai * br);
+    let len = 2 * (n_complex as usize);
+    if len == 0 {
+        return;
+    }
+    if dst == a as *mut f64 && a == b {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        for c in d.chunks_exact_mut(2) {
+            let (ar, ai) = (c[0], c[1]);
+            c[0] = ar.mul_add(ar, -(ai * ai));
+            c[1] = (ar + ar) * ai;
+        }
+    } else if dst == a as *mut f64 && ptrs_disjoint(dst, b, len) {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        let bs = unsafe { std::slice::from_raw_parts(b, len) };
+        for (c, y) in d.chunks_exact_mut(2).zip(bs.chunks_exact(2)) {
+            let (ar, ai, br, bi) = (c[0], c[1], y[0], y[1]);
+            c[0] = ar.mul_add(br, -(ai * bi));
+            c[1] = ar.mul_add(bi, ai * br);
+        }
+    } else if dst == b as *mut f64 && ptrs_disjoint(dst, a, len) {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        let as_ = unsafe { std::slice::from_raw_parts(a, len) };
+        for (c, x) in d.chunks_exact_mut(2).zip(as_.chunks_exact(2)) {
+            let (ar, ai, br, bi) = (x[0], x[1], c[0], c[1]);
+            c[0] = ar.mul_add(br, -(ai * bi));
+            c[1] = ar.mul_add(bi, ai * br);
+        }
+    } else if ptrs_disjoint(dst, a, len) && ptrs_disjoint(dst, b, len) {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        let as_ = unsafe { std::slice::from_raw_parts(a, len) };
+        let bs = unsafe { std::slice::from_raw_parts(b, len) };
+        for ((c, x), y) in d.chunks_exact_mut(2).zip(as_.chunks_exact(2)).zip(bs.chunks_exact(2)) {
+            let (ar, ai, br, bi) = (x[0], x[1], y[0], y[1]);
+            c[0] = ar.mul_add(br, -(ai * bi));
+            c[1] = ar.mul_add(bi, ai * br);
+        }
+    } else {
+        let mut j = 0usize;
+        while j < len {
+            unsafe {
+                let (ar, ai, br, bi) = (*a.add(j), *a.add(j + 1), *b.add(j), *b.add(j + 1));
+                *dst.add(j) = ar.mul_add(br, -(ai * bi));
+                *dst.add(j + 1) = ar.mul_add(bi, ai * br);
+            }
+            j += 2;
         }
     }
 }
@@ -974,27 +1933,111 @@ pub unsafe extern "C" fn ref_fft_pmuladd(
     sub_second: u64,
 ) {
     let [a1, b1, a2, b2] = unsafe { *ptrs };
-    let n = n_complex as usize;
-    let sign = if sub_second != 0 { -1.0 } else { 1.0 };
-    for j in 0..n {
-        let a1r = unsafe { *a1.add(2 * j) };
-        let a1i = unsafe { *a1.add(2 * j + 1) };
-        let b1r = unsafe { *b1.add(2 * j) };
-        let b1i = unsafe { *b1.add(2 * j + 1) };
+    let len = 2 * (n_complex as usize);
+    if len == 0 {
+        return;
+    }
+    let sub = sub_second != 0;
+    if ptrs_disjoint(dst, a1, len)
+        && ptrs_disjoint(dst, b1, len)
+        && ptrs_disjoint(dst, a2, len)
+        && ptrs_disjoint(dst, b2, len)
+    {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        let s_a1 = unsafe { std::slice::from_raw_parts(a1, len) };
+        let s_b1 = unsafe { std::slice::from_raw_parts(b1, len) };
+        let s_a2 = unsafe { std::slice::from_raw_parts(a2, len) };
+        let s_b2 = unsafe { std::slice::from_raw_parts(b2, len) };
+        if sub {
+            for ((((o, x1), y1), x2), y2) in d
+                .chunks_exact_mut(2)
+                .zip(s_a1.chunks_exact(2))
+                .zip(s_b1.chunks_exact(2))
+                .zip(s_a2.chunks_exact(2))
+                .zip(s_b2.chunks_exact(2))
+            {
+                let p1r = x1[0].mul_add(y1[0], -(x1[1] * y1[1]));
+                let p1i = x1[0].mul_add(y1[1], x1[1] * y1[0]);
+                let p2r = x2[0].mul_add(y2[0], -(x2[1] * y2[1]));
+                let p2i = x2[0].mul_add(y2[1], x2[1] * y2[0]);
+                o[0] = p1r - p2r;
+                o[1] = p1i - p2i;
+            }
+        } else {
+            for ((((o, x1), y1), x2), y2) in d
+                .chunks_exact_mut(2)
+                .zip(s_a1.chunks_exact(2))
+                .zip(s_b1.chunks_exact(2))
+                .zip(s_a2.chunks_exact(2))
+                .zip(s_b2.chunks_exact(2))
+            {
+                let p1r = x1[0].mul_add(y1[0], -(x1[1] * y1[1]));
+                let p1i = x1[0].mul_add(y1[1], x1[1] * y1[0]);
+                let p2r = x2[0].mul_add(y2[0], -(x2[1] * y2[1]));
+                let p2i = x2[0].mul_add(y2[1], x2[1] * y2[0]);
+                o[0] = p1r + p2r;
+                o[1] = p1i + p2i;
+            }
+        }
+        return;
+    }
+    let mut j = 0usize;
+    if sub {
+        while j < len {
+            unsafe {
+                let (a1r, a1i) = (*a1.add(j), *a1.add(j + 1));
+                let (b1r, b1i) = (*b1.add(j), *b1.add(j + 1));
+                let (a2r, a2i) = (*a2.add(j), *a2.add(j + 1));
+                let (b2r, b2i) = (*b2.add(j), *b2.add(j + 1));
+                *dst.add(j) =
+                    a1r.mul_add(b1r, -(a1i * b1i)) - a2r.mul_add(b2r, -(a2i * b2i));
+                *dst.add(j + 1) =
+                    a1r.mul_add(b1i, a1i * b1r) - a2r.mul_add(b2i, a2i * b2r);
+            }
+            j += 2;
+        }
+    } else {
+        while j < len {
+            unsafe {
+                let (a1r, a1i) = (*a1.add(j), *a1.add(j + 1));
+                let (b1r, b1i) = (*b1.add(j), *b1.add(j + 1));
+                let (a2r, a2i) = (*a2.add(j), *a2.add(j + 1));
+                let (b2r, b2i) = (*b2.add(j), *b2.add(j + 1));
+                *dst.add(j) =
+                    a1r.mul_add(b1r, -(a1i * b1i)) + a2r.mul_add(b2r, -(a2i * b2i));
+                *dst.add(j + 1) =
+                    a1r.mul_add(b1i, a1i * b1r) + a2r.mul_add(b2i, a2i * b2r);
+            }
+            j += 2;
+        }
+    }
+}
 
-        let a2r = unsafe { *a2.add(2 * j) };
-        let a2i = unsafe { *a2.add(2 * j + 1) };
-        let b2r = unsafe { *b2.add(2 * j) };
-        let b2i = unsafe { *b2.add(2 * j + 1) };
-
-        let p1r = a1r.mul_add(b1r, -(a1i * b1i));
-        let p1i = a1r.mul_add(b1i, a1i * b1r);
-        let p2r = a2r.mul_add(b2r, -(a2i * b2i));
-        let p2i = a2r.mul_add(b2i, a2i * b2r);
-
-        unsafe {
-            *dst.add(2 * j) = p1r + sign * p2r;
-            *dst.add(2 * j + 1) = p1i + sign * p2i;
+#[inline(always)]
+fn fft_unweight_round(bs: &[f64], iws: &[f64], out_r: &mut [f64], out_err: &mut [f64], imag: bool) {
+    if !imag {
+        for (((r_dst, e_dst), z), w) in out_r
+            .iter_mut()
+            .zip(out_err.iter_mut())
+            .zip(bs.chunks_exact(2))
+            .zip(iws.chunks_exact(2))
+        {
+            let y = z[0].mul_add(w[0], -(z[1] * w[1]));
+            let r = y.round_ties_even();
+            *r_dst = r;
+            *e_dst = (y - r).abs();
+        }
+    } else {
+        for (((r_dst, e_dst), z), w) in out_r
+            .iter_mut()
+            .zip(out_err.iter_mut())
+            .zip(bs.chunks_exact(2))
+            .zip(iws.chunks_exact(2))
+        {
+            let y = z[0].mul_add(w[1], z[1] * w[0]);
+            let r = y.round_ties_even();
+            *r_dst = r;
+            *e_dst = (y - r).abs();
         }
     }
 }
@@ -1009,67 +2052,113 @@ pub unsafe extern "C" fn ref_fft_carry(
     let out_len = c.out_limbs as usize;
     let n = c.n_complex as usize;
     let b = c.coeff_bits as usize;
+    let bs = unsafe { std::slice::from_raw_parts(buf, 2 * n) };
+    let iws = unsafe { std::slice::from_raw_parts(inv_weights, 2 * n) };
 
-    let mut digits = vec![0i64; 2 * n];
-    let mut max_err = 0.0f64;
-    for j in 0..n {
-        let zr = unsafe { *buf.add(2 * j) };
-        let zi = unsafe { *buf.add(2 * j + 1) };
-        let wr = unsafe { *inv_weights.add(2 * j) };
-        let wi = unsafe { *inv_weights.add(2 * j + 1) };
-        let yr = zr.mul_add(wr, -(zi * wi));
-        let yi = zr.mul_add(wi, zi * wr);
-        let rr = yr.round_ties_even();
-        let ri = yi.round_ties_even();
-        let er = (yr - rr).abs();
-        let ei = (yi - ri).abs();
-        if er > max_err {
-            max_err = er;
-        }
-        if ei > max_err {
-            max_err = ei;
-        }
-        digits[j] = rr as i64;
-        digits[j + n] = ri as i64;
-    }
-
-    for i in 0..out_len {
-        unsafe { *out_limbs.add(i) = 0 };
-    }
-
-    let mask = (1i128 << b) - 1;
-    let mut carry: i128 = 0;
-    let mut bit_buf: u128 = 0;
+    let mask = (1i64 << b) - 1;
+    let mut carry: i64 = 0;
+    let mut bit_buf: u64 = 0;
     let mut bit_cnt: usize = 0;
     let mut limb_idx: usize = 0;
+    let mut max_err = 0.0f64;
 
-    for &d in &digits {
-        let val = (d as i128) + carry;
-        let coeff = (val & mask) as u128;
-        carry = val >> b;
-        bit_buf |= coeff << bit_cnt;
-        bit_cnt += b;
-        while bit_cnt >= 64 {
-            if limb_idx < out_len {
-                unsafe { *out_limbs.add(limb_idx) = bit_buf as u64 };
+    // Stream real half (`digits[0..n]`) then imag half (`digits[n..2*n]`) through L1-resident
+    // stack arrays so unweighting and rounding vectorize cleanly across contiguous lanes.
+    let mut r_buf = [0.0f64; 256];
+    let mut e_buf = [0.0f64; 256];
+    let mut d_buf = [0i64; 256];
+    for pass in 0..2 {
+        let imag = pass != 0;
+        let mut base = 0usize;
+        while base < n {
+            let len = (n - base).min(256);
+            fft_unweight_round(
+                &bs[2 * base..2 * (base + len)],
+                &iws[2 * base..2 * (base + len)],
+                &mut r_buf[..len],
+                &mut e_buf[..len],
+                imag,
+            );
+            let mut m4 = [0.0f64; 4];
+            let mut a4 = [0.0f64; 4];
+            let len4 = len & !3;
+            let mut k = 0usize;
+            while k < len4 {
+                for l in 0..4 {
+                    let e = e_buf[k + l];
+                    if e > m4[l] {
+                        m4[l] = e;
+                    }
+                    let av = r_buf[k + l].abs();
+                    if av > a4[l] {
+                        a4[l] = av;
+                    }
+                }
+                k += 4;
             }
-            limb_idx += 1;
-            bit_buf >>= 64;
-            bit_cnt -= 64;
+            let mut max_abs = 0.0f64;
+            for l in 0..4 {
+                if m4[l] > max_err {
+                    max_err = m4[l];
+                }
+                if a4[l] > max_abs {
+                    max_abs = a4[l];
+                }
+            }
+            while k < len {
+                if e_buf[k] > max_err {
+                    max_err = e_buf[k];
+                }
+                let av = r_buf[k].abs();
+                if av > max_abs {
+                    max_abs = av;
+                }
+                k += 1;
+            }
+            if max_abs < F64_I51_LIMIT {
+                for i in 0..len {
+                    d_buf[i] = f64_to_i64_51(r_buf[i]);
+                }
+            } else {
+                for i in 0..len {
+                    // SAFETY: FFT coefficients are finite exact integers inside `[-2^53, 2^53]`.
+                    d_buf[i] = unsafe { r_buf[i].to_int_unchecked::<i64>() };
+                }
+            }
+            for &d in &d_buf[..len] {
+                let val = d + carry;
+                let coeff = (val & mask) as u64;
+                carry = val >> b;
+                bit_buf |= coeff << bit_cnt;
+                bit_cnt += b;
+                if bit_cnt >= 64 {
+                    if limb_idx < out_len {
+                        unsafe { *out_limbs.add(limb_idx) = bit_buf };
+                    }
+                    limb_idx += 1;
+                    bit_cnt -= 64;
+                    bit_buf = coeff >> (b - bit_cnt);
+                }
+            }
+            base += len;
         }
     }
+    let mut final_buf = bit_buf as u128;
     if carry > 0 {
-        bit_buf |= (carry as u128) << bit_cnt;
+        final_buf |= (carry as u128) << bit_cnt;
     }
-    while limb_idx < out_len && bit_buf != 0 {
-        unsafe { *out_limbs.add(limb_idx) = bit_buf as u64 };
+    while limb_idx < out_len && final_buf != 0 {
+        unsafe { *out_limbs.add(limb_idx) = final_buf as u64 };
         limb_idx += 1;
-        bit_buf >>= 64;
+        final_buf >>= 64;
+    }
+    if limb_idx < out_len {
+        unsafe { std::ptr::write_bytes(out_limbs.add(limb_idx), 0, out_len - limb_idx) };
     }
 
     let mut dummy = [0u64; 3];
     let w0 = unsafe { ref_check_n(out_limbs, c.out_limbs, &mut dummy, 0) };
-    c.top_carry = carry as i64 as u64;
+    c.top_carry = carry as u64;
     c.max_err = max_err;
     c.check_word = w0;
 }
@@ -1078,13 +2167,28 @@ pub unsafe extern "C" fn ref_fft_carry(
 // Family 3: Reference NTT Kernels (8)
 // ============================================================================
 
+#[inline(always)]
+fn extract_bits_u64_fast(limbs: *const u64, in_len: usize, bit_pos: usize, width: usize) -> u64 {
+    debug_assert!(width > 0 && width <= 48);
+    let li = bit_pos >> 6;
+    if li >= in_len {
+        return 0;
+    }
+    let bo = bit_pos & 63;
+    let mask = (1u64 << width) - 1;
+    let lo = unsafe { *limbs.add(li) };
+    let hi = if li + 1 < in_len { unsafe { *limbs.add(li + 1) } } else { 0 };
+    let pair = (lo as u128) | ((hi as u128) << 64);
+    ((pair >> bo) as u64) & mask
+}
+
 #[inline]
-fn extract_coeff_mod_p(limbs: &[u64], bit_pos: usize, width: usize, p: f64, inv_p: f64) -> f64 {
-    if bit_pos >= limbs.len() * 64 {
+fn extract_coeff_mod_p(limbs: *const u64, in_len: usize, bit_pos: usize, width: usize, p: f64, inv_p: f64) -> f64 {
+    if bit_pos >= in_len * 64 {
         return 0.0;
     }
     if width <= 32 {
-        let v = extract_bits_u64(limbs, bit_pos, width) as f64;
+        let v = u64_52_to_f64(extract_bits_u64_fast(limbs, in_len, bit_pos, width));
         return if v >= p { v - p } else { v };
     }
     // Extract in 32-bit chunks from most-significant chunk down to least-significant chunk,
@@ -1095,7 +2199,7 @@ fn extract_coeff_mod_p(limbs: &[u64], bit_pos: usize, width: usize, p: f64, inv_
     for chunk in (0..num_chunks).rev() {
         let c_bit = bit_pos + chunk * 32;
         let c_w = (width - chunk * 32).min(32);
-        let part = extract_bits_u64(limbs, c_bit, c_w) as f64;
+        let part = u64_52_to_f64(extract_bits_u64_fast(limbs, in_len, c_bit, c_w));
         let part_red = if part >= p { part - p } else { part };
         if chunk + 1 < num_chunks {
             acc = fma_mul_mod(acc, two32_mod, p, inv_p);
@@ -1103,25 +2207,6 @@ fn extract_coeff_mod_p(limbs: &[u64], bit_pos: usize, width: usize, p: f64, inv_
         acc = fma_add_mod(acc, part_red, p);
     }
     acc
-}
-
-#[inline]
-fn extract_bits_u64_wide(limbs: &[u64], bit_pos: usize, width: usize) -> u64 {
-    debug_assert!(width > 0 && width <= 64);
-    let limb_idx = bit_pos >> 6;
-    if limb_idx >= limbs.len() {
-        return 0;
-    }
-    let bit_off = bit_pos & 63;
-    let mut val = limbs[limb_idx] >> bit_off;
-    if bit_off + width > 64 && limb_idx + 1 < limbs.len() {
-        val |= limbs[limb_idx + 1] << (64 - bit_off);
-    }
-    if width < 64 {
-        val & ((1u64 << width) - 1)
-    } else {
-        val
-    }
 }
 
 /// Stride in `f64` elements between 48-bit planes produced/consumed by planar `ntt_split`
@@ -1134,6 +2219,270 @@ pub const fn ntt_planar_stride(count: usize) -> usize {
         ((count + 7) & !7) + 8
     } else {
         count
+    }
+}
+
+#[inline(always)]
+fn reduce_planar_small_k<const NC: usize>(
+    dst: &mut [f64],
+    planes: &[f64],
+    src_base: usize,
+    stride_el: usize,
+    two48: f64,
+    p: f64,
+    inv_p: f64,
+) {
+    let n = dst.len();
+    let t48p = two48 * inv_p;
+    let mut ptrs = [std::ptr::null::<f64>(); NC];
+    for ch in 0..NC {
+        ptrs[ch] = unsafe { planes.as_ptr().add(ch * stride_el + src_base) };
+    }
+    for i in 0..n {
+        let mut acc = unsafe { *ptrs[NC - 1].add(i) };
+        for ch in (0..(NC - 1)).rev() {
+            let part = unsafe { *ptrs[ch].add(i) };
+            acc = fma_mul_shoup(acc, two48, t48p, p) + part;
+        }
+        dst[i] = fma_canon(acc, p, inv_p);
+    }
+}
+
+#[inline(always)]
+fn reduce_planar_row(
+    dst: &mut [f64],
+    planes: &[f64],
+    src_base: usize,
+    stride_el: usize,
+    num_chunks: usize,
+    two48: f64,
+    p: f64,
+    inv_p: f64,
+) {
+    let n = dst.len();
+    let small_planes = p > ((1u64 << 48) as f64);
+    if small_planes {
+        match num_chunks {
+            1 => dst.copy_from_slice(&planes[src_base..src_base + n]),
+            2 => reduce_planar_small_k::<2>(dst, planes, src_base, stride_el, two48, p, inv_p),
+            3 => reduce_planar_small_k::<3>(dst, planes, src_base, stride_el, two48, p, inv_p),
+            4 => reduce_planar_small_k::<4>(dst, planes, src_base, stride_el, two48, p, inv_p),
+            5 => reduce_planar_small_k::<5>(dst, planes, src_base, stride_el, two48, p, inv_p),
+            6 => reduce_planar_small_k::<6>(dst, planes, src_base, stride_el, two48, p, inv_p),
+            7 => reduce_planar_small_k::<7>(dst, planes, src_base, stride_el, two48, p, inv_p),
+            8 => reduce_planar_small_k::<8>(dst, planes, src_base, stride_el, two48, p, inv_p),
+            _ => {
+                let t48p = two48 * inv_p;
+                for i in 0..n {
+                    let mut acc = planes[(num_chunks - 1) * stride_el + src_base + i];
+                    for ch in (0..(num_chunks - 1)).rev() {
+                        let part = planes[ch * stride_el + src_base + i];
+                        acc = fma_mul_shoup(acc, two48, t48p, p) + part;
+                    }
+                    dst[i] = fma_canon(acc, p, inv_p);
+                }
+            }
+        }
+        return;
+    }
+    for i in 0..n {
+        let mut acc = 0.0f64;
+        for ch in (0..num_chunks).rev() {
+            let mut part = planes[ch * stride_el + src_base + i];
+            if part >= p {
+                part -= p;
+            }
+            if ch + 1 < num_chunks {
+                acc = fma_mul_mod(acc, two48, p, inv_p);
+            }
+            acc = fma_add_mod(acc, part, p);
+        }
+        dst[i] = acc;
+    }
+}
+
+#[inline(always)]
+unsafe fn extract_planar_span_k<const NC: usize>(
+    dst: *mut f64,
+    out_base: usize,
+    stride_el: usize,
+    limbs: *const u64,
+    in_len: usize,
+    start_idx: usize,
+    len: usize,
+    b: usize,
+) {
+    let total_in_bits = in_len * 64;
+    let safe_bits = in_len.saturating_sub(1) * 64;
+    let last_w = b - (NC - 1) * 48;
+    let m48 = (1u64 << 48) - 1;
+    let m_last = (1u64 << last_w) - 1;
+    let mut ptrs = [std::ptr::null_mut::<f64>(); NC];
+    for ch in 0..NC {
+        ptrs[ch] = unsafe { dst.add(ch * stride_el + out_base) };
+    }
+    let mut bit_pos = start_idx * b;
+    let mut i = 0usize;
+    let top_off = (NC - 1) * 48;
+    while i < len && bit_pos + top_off < safe_bits {
+        for ch in 0..NC {
+            let bp = bit_pos + ch * 48;
+            let li = bp >> 6;
+            let bo = bp & 63;
+            let pair = unsafe { (*limbs.add(li) as u128) | ((*limbs.add(li + 1) as u128) << 64) };
+            let mask = if ch + 1 == NC { m_last } else { m48 };
+            unsafe { *ptrs[ch].add(i) = u64_52_to_f64(((pair >> bo) as u64) & mask) };
+        }
+        bit_pos += b;
+        i += 1;
+    }
+    while i < len {
+        for ch in 0..NC {
+            let bp = bit_pos + ch * 48;
+            let cw = if ch + 1 == NC { last_w } else { 48 };
+            let v = if bp < total_in_bits {
+                u64_52_to_f64(extract_bits_u64_fast(limbs, in_len, bp, cw))
+            } else {
+                0.0
+            };
+            unsafe { *ptrs[ch].add(i) = v };
+        }
+        bit_pos += b;
+        i += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn extract_planar_span(
+    dst: *mut f64,
+    out_base: usize,
+    stride_el: usize,
+    limbs: *const u64,
+    in_len: usize,
+    start_idx: usize,
+    len: usize,
+    b: usize,
+    num_chunks: usize,
+) {
+    match num_chunks {
+        1 => unsafe { extract_planar_span_k::<1>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        2 => unsafe { extract_planar_span_k::<2>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        3 => unsafe { extract_planar_span_k::<3>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        4 => unsafe { extract_planar_span_k::<4>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        5 => unsafe { extract_planar_span_k::<5>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        6 => unsafe { extract_planar_span_k::<6>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        7 => unsafe { extract_planar_span_k::<7>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        8 => unsafe { extract_planar_span_k::<8>(dst, out_base, stride_el, limbs, in_len, start_idx, len, b) },
+        _ => {
+            let total_in_bits = in_len * 64;
+            let mut bit_pos = start_idx * b;
+            for i in 0..len {
+                for ch in 0..num_chunks {
+                    let c_bit = bit_pos + ch * 48;
+                    let c_w = (b - ch * 48).min(48);
+                    let part = if c_bit < total_in_bits {
+                        u64_52_to_f64(extract_bits_u64_fast(limbs, in_len, c_bit, c_w))
+                    } else {
+                        0.0
+                    };
+                    unsafe { *dst.add(ch * stride_el + out_base + i) = part };
+                }
+                bit_pos += b;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn direct_split_span(
+    dst_slice: &mut [f64],
+    limbs: *const u64,
+    in_len: usize,
+    start_idx: usize,
+    b: usize,
+    num_chunks_48: usize,
+    use_48: bool,
+    two48_mod: f64,
+    p: f64,
+    inv_p: f64,
+) {
+    let len = dst_slice.len();
+    if use_48 && num_chunks_48 <= 8 {
+        if num_chunks_48 == 1 {
+            unsafe {
+                extract_planar_span_k::<1>(
+                    dst_slice.as_mut_ptr(),
+                    0,
+                    len,
+                    limbs,
+                    in_len,
+                    start_idx,
+                    len,
+                    b,
+                );
+            }
+            return;
+        }
+        // Extract 64-element batches into L1-resident stack planes, then run vectorized Horner.
+        let mut planes = [0.0f64; 64 * 8];
+        let mut off = 0usize;
+        while off < len {
+            let clen = (len - off).min(64);
+            unsafe {
+                extract_planar_span(
+                    planes.as_mut_ptr(),
+                    0,
+                    64,
+                    limbs,
+                    in_len,
+                    start_idx + off,
+                    clen,
+                    b,
+                    num_chunks_48,
+                );
+            }
+            reduce_planar_row(
+                &mut dst_slice[off..off + clen],
+                &planes,
+                0,
+                64,
+                num_chunks_48,
+                two48_mod,
+                p,
+                inv_p,
+            );
+            off += clen;
+        }
+        return;
+    }
+    let total_in_bits = in_len * 64;
+    if use_48 {
+        for i in 0..len {
+            let bit_pos = (start_idx + i) * b;
+            if bit_pos >= total_in_bits {
+                dst_slice[i] = 0.0;
+                continue;
+            }
+            let mut acc = 0.0f64;
+            for ch in (0..num_chunks_48).rev() {
+                let c_bit = bit_pos + ch * 48;
+                let c_w = (b - ch * 48).min(48);
+                let part = if c_bit < total_in_bits {
+                    u64_52_to_f64(extract_bits_u64_fast(limbs, in_len, c_bit, c_w))
+                } else {
+                    0.0
+                };
+                if ch + 1 < num_chunks_48 {
+                    acc = fma_mul_mod(acc, two48_mod, p, inv_p);
+                }
+                acc = fma_add_mod(acc, part, p);
+            }
+            dst_slice[i] = acc;
+        }
+    } else {
+        for i in 0..len {
+            dst_slice[i] = extract_coeff_mod_p(limbs, in_len, (start_idx + i) * b, b, p, inv_p);
+        }
     }
 }
 
@@ -1158,44 +2507,37 @@ pub unsafe extern "C" fn ref_ntt_split(
         let stride_el = ntt_planar_stride(plane_cnt);
         let total_el = (num_chunks - 1) * stride_el + plane_cnt;
         let planes = unsafe { std::slice::from_raw_parts(limbs as *const f64, total_el) };
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, count) };
         let two48_mod = ((1u64 << 48) % (c.p as u64)) as f64;
         let col_stride = c.col_stride as usize;
-        let cpr = if col_stride != 0 {
-            (c.cols_per_row as usize).max(1)
+        if col_stride == 0 {
+            reduce_planar_row(dst_slice, planes, 0, stride_el, num_chunks, two48_mod, c.p, c.inv_p);
         } else {
-            count
-        };
-        let start_col = c.start_coeff as usize;
-        for i in 0..count {
-            let src_idx = if col_stride != 0 {
-                (i / cpr) * col_stride + start_col + (i % cpr)
-            } else {
-                i
-            };
-            let mut acc = 0.0f64;
-            for ch in (0..num_chunks).rev() {
-                let mut part = planes[ch * stride_el + src_idx];
-                if part >= c.p {
-                    part -= c.p;
-                }
-                if ch + 1 < num_chunks {
-                    acc = fma_mul_mod(acc, two48_mod, c.p, c.inv_p);
-                }
-                acc = fma_add_mod(acc, part, c.p);
-            }
-            unsafe {
-                *dst.add(i) = acc;
+            let cpr = (c.cols_per_row as usize).max(1);
+            let start_col = c.start_coeff as usize;
+            let mut off = 0usize;
+            let mut r = 0usize;
+            while off < count {
+                let row_len = (count - off).min(cpr);
+                let src_base = r * col_stride + start_col;
+                reduce_planar_row(
+                    &mut dst_slice[off..off + row_len],
+                    planes,
+                    src_base,
+                    stride_el,
+                    num_chunks,
+                    two48_mod,
+                    c.p,
+                    c.inv_p,
+                );
+                off += row_len;
+                r += 1;
             }
         }
         return;
     }
 
     let in_len = c.in_limbs as usize;
-    let limb_slice = if in_len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(limbs, in_len) }
-    };
     let start = c.start_coeff as usize;
     let stride = c.col_stride as usize;
     let cols = c.cols_per_row as usize;
@@ -1203,57 +2545,315 @@ pub unsafe extern "C" fn ref_ntt_split(
     if c.mode == NTT_SPLIT_MODE_EXTRACT_PLANAR {
         let num_chunks = b.div_ceil(48);
         let stride_el = ntt_planar_stride(count);
-        let emit_one = |out_i: usize, idx: usize| {
-            let bit_pos = idx * b;
-            for ch in 0..num_chunks {
-                let c_bit = bit_pos + ch * 48;
-                let c_w = (b - ch * 48).min(48);
-                let part = if c_bit < limb_slice.len() * 64 {
-                    extract_bits_u64_wide(limb_slice, c_bit, c_w) as f64
-                } else {
-                    0.0
-                };
-                unsafe {
-                    *dst.add(ch * stride_el + out_i) = part;
-                }
-            }
-        };
         if stride == 0 {
-            for i in 0..count {
-                emit_one(i, start + i);
+            unsafe {
+                extract_planar_span(dst, 0, stride_el, limbs, in_len, start, count, b, num_chunks);
             }
         } else {
             debug_assert!(cols > 0 && count % cols == 0);
             let rows = count / cols;
             for r in 0..rows {
-                for col in 0..cols {
-                    emit_one(r * cols + col, start + r * stride + col);
+                unsafe {
+                    extract_planar_span(
+                        dst,
+                        r * cols,
+                        stride_el,
+                        limbs,
+                        in_len,
+                        start + r * stride,
+                        cols,
+                        b,
+                        num_chunks,
+                    );
                 }
             }
         }
         return;
     }
 
+    // Direct mode: use 48-bit vectorized Horner whenever `p > 2^48` (all standard NTT primes).
+    let use_48 = c.p > ((1u64 << 48) as f64);
+    let two48_mod = if use_48 {
+        ((1u64 << 48) % (c.p as u64)) as f64
+    } else {
+        0.0
+    };
+    let num_chunks_48 = b.div_ceil(48);
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, count) };
     if stride == 0 {
-        for i in 0..count {
-            let idx = start + i;
-            unsafe {
-                *dst.add(i) = extract_coeff_mod_p(limb_slice, idx * b, b, c.p, c.inv_p);
-            }
+        unsafe {
+            direct_split_span(
+                dst_slice,
+                limbs,
+                in_len,
+                start,
+                b,
+                num_chunks_48,
+                use_48,
+                two48_mod,
+                c.p,
+                c.inv_p,
+            );
         }
     } else {
         debug_assert!(cols > 0 && count % cols == 0);
         let rows = count / cols;
         for r in 0..rows {
-            for col in 0..cols {
-                let idx = start + r * stride + col;
-                unsafe {
-                    *dst.add(r * cols + col) =
-                        extract_coeff_mod_p(limb_slice, idx * b, b, c.p, c.inv_p);
-                }
+            let out_base = r * cols;
+            unsafe {
+                direct_split_span(
+                    &mut dst_slice[out_base..out_base + cols],
+                    limbs,
+                    in_len,
+                    start + r * stride,
+                    b,
+                    num_chunks_48,
+                    use_48,
+                    two48_mod,
+                    c.p,
+                    c.inv_p,
+                );
             }
         }
     }
+}
+
+#[inline(always)]
+fn ntt_fwd_r2_slices(s0: &mut [f64], s1: &mut [f64], w: f64, p: f64, inv_p: f64, canon: bool) {
+    let n = s0.len().min(s1.len());
+    let wp = w * inv_p;
+    if canon {
+        for i in 0..n {
+            let a0 = s0[i];
+            let t = fma_mul_shoup(s1[i], w, wp, p);
+            s0[i] = fma_canon(a0 + t, p, inv_p);
+            s1[i] = fma_canon(a0 - t, p, inv_p);
+        }
+    } else {
+        for i in 0..n {
+            let a0 = s0[i];
+            let t = fma_mul_shoup(s1[i], w, wp, p);
+            s0[i] = fma_reduce_signed(a0 + t, p, inv_p);
+            s1[i] = fma_reduce_signed(a0 - t, p, inv_p);
+        }
+    }
+}
+
+/// Forward radix-4 butterfly using only 2 signed reductions per 4 elements (instead of 4),
+/// maintaining the loop invariant `|x| <= 1.05p` with low vector register pressure.
+#[inline(always)]
+fn ntt_fwd_r4_slices(
+    s0: &mut [f64],
+    s1: &mut [f64],
+    s2: &mut [f64],
+    s3: &mut [f64],
+    w1: f64,
+    w2: f64,
+    w3: f64,
+    p: f64,
+    inv_p: f64,
+    canon: bool,
+) {
+    let q = s0.len().min(s1.len()).min(s2.len()).min(s3.len());
+    let w1p = w1 * inv_p;
+    if canon {
+        for i in 0..q {
+            let a0 = s0[i];
+            let a1 = s1[i];
+            let t2 = fma_mul_shoup(s2[i], w1, w1p, p);
+            let t3 = fma_mul_shoup(s3[i], w1, w1p, p);
+            let u0 = fma_canon(a0 + t2, p, inv_p);
+            let u2 = fma_canon(a0 - t2, p, inv_p);
+            let v1 = fma_mul_signed(a1 + t3, w2, p, inv_p);
+            let v3 = fma_mul_signed(a1 - t3, w3, p, inv_p);
+            let y0 = u0 + v1;
+            let y0 = if y0 >= p { y0 - p } else { y0 };
+            s0[i] = if y0 < 0.0 { y0 + p } else { y0 };
+            let y1 = u0 - v1;
+            let y1 = if y1 >= p { y1 - p } else { y1 };
+            s1[i] = if y1 < 0.0 { y1 + p } else { y1 };
+            let y2 = u2 + v3;
+            let y2 = if y2 >= p { y2 - p } else { y2 };
+            s2[i] = if y2 < 0.0 { y2 + p } else { y2 };
+            let y3 = u2 - v3;
+            let y3 = if y3 >= p { y3 - p } else { y3 };
+            s3[i] = if y3 < 0.0 { y3 + p } else { y3 };
+        }
+    } else {
+        for i in 0..q {
+            let a0 = s0[i];
+            let a1 = s1[i];
+            let t2 = fma_mul_shoup(s2[i], w1, w1p, p);
+            let t3 = fma_mul_shoup(s3[i], w1, w1p, p);
+            let u0 = fma_reduce_signed(a0 + t2, p, inv_p);
+            let u2 = fma_reduce_signed(a0 - t2, p, inv_p);
+            let v1 = fma_mul_signed(a1 + t3, w2, p, inv_p);
+            let v3 = fma_mul_signed(a1 - t3, w3, p, inv_p);
+            s0[i] = u0 + v1;
+            s1[i] = u0 - v1;
+            s2[i] = u2 + v3;
+            s3[i] = u2 - v3;
+        }
+    }
+}
+
+#[inline(always)]
+fn ntt_fwd_r4_pass(
+    buf: &mut [f64],
+    w1: f64,
+    w2: f64,
+    w3: f64,
+    p: f64,
+    inv_p: f64,
+    canon: bool,
+) {
+    let q = buf.len() >> 2;
+    let (s0, rest) = buf.split_at_mut(q);
+    let (s1, rest) = rest.split_at_mut(q);
+    let (s2, s3) = rest.split_at_mut(q);
+    ntt_fwd_r4_slices(s0, s1, s2, s3, w1, w2, w3, p, inv_p, canon);
+}
+
+#[inline(always)]
+fn ntt_fwd_4_canon(buf: &mut [f64], tw: &[f64], node: usize, p: f64, inv_p: f64) {
+    let (w1, w2, w3) = unsafe {
+        (
+            *tw.get_unchecked(node),
+            *tw.get_unchecked(2 * node),
+            *tw.get_unchecked(2 * node + 1),
+        )
+    };
+    let t2 = fma_mul_signed(buf[2], w1, p, inv_p);
+    let t3 = fma_mul_signed(buf[3], w1, p, inv_p);
+    let u0 = fma_canon(buf[0] + t2, p, inv_p);
+    let u2 = fma_canon(buf[0] - t2, p, inv_p);
+    let v1 = fma_mul_signed(buf[1] + t3, w2, p, inv_p);
+    let v3 = fma_mul_signed(buf[1] - t3, w3, p, inv_p);
+    let y0 = u0 + v1;
+    let y0 = if y0 >= p { y0 - p } else { y0 };
+    buf[0] = if y0 < 0.0 { y0 + p } else { y0 };
+    let y1 = u0 - v1;
+    let y1 = if y1 >= p { y1 - p } else { y1 };
+    buf[1] = if y1 < 0.0 { y1 + p } else { y1 };
+    let y2 = u2 + v3;
+    let y2 = if y2 >= p { y2 - p } else { y2 };
+    buf[2] = if y2 < 0.0 { y2 + p } else { y2 };
+    let y3 = u2 - v3;
+    let y3 = if y3 >= p { y3 - p } else { y3 };
+    buf[3] = if y3 < 0.0 { y3 + p } else { y3 };
+}
+
+/// Vectorizable batch of terminal 4-point forward butterflies (`step == 4`).
+#[inline(always)]
+fn ntt_fwd_4_batch(buf: &mut [f64], tw: &[f64], base_node: usize, p: f64, inv_p: f64) {
+    let b4 = buf.len() >> 2;
+    for j in 0..b4 {
+        let off = j * 4;
+        let nd = base_node + j;
+        let (w1, w2, w3) = unsafe {
+            (
+                *tw.get_unchecked(nd),
+                *tw.get_unchecked(2 * nd),
+                *tw.get_unchecked(2 * nd + 1),
+            )
+        };
+        let t2 = fma_mul_signed(buf[off + 2], w1, p, inv_p);
+        let t3 = fma_mul_signed(buf[off + 3], w1, p, inv_p);
+        let u0 = fma_canon(buf[off] + t2, p, inv_p);
+        let u2 = fma_canon(buf[off] - t2, p, inv_p);
+        let v1 = fma_mul_signed(buf[off + 1] + t3, w2, p, inv_p);
+        let v3 = fma_mul_signed(buf[off + 1] - t3, w3, p, inv_p);
+        let y0 = u0 + v1;
+        let y0 = if y0 >= p { y0 - p } else { y0 };
+        buf[off] = if y0 < 0.0 { y0 + p } else { y0 };
+        let y1 = u0 - v1;
+        let y1 = if y1 >= p { y1 - p } else { y1 };
+        buf[off + 1] = if y1 < 0.0 { y1 + p } else { y1 };
+        let y2 = u2 + v3;
+        let y2 = if y2 >= p { y2 - p } else { y2 };
+        buf[off + 2] = if y2 < 0.0 { y2 + p } else { y2 };
+        let y3 = u2 - v3;
+        let y3 = if y3 >= p { y3 - p } else { y3 };
+        buf[off + 3] = if y3 < 0.0 { y3 + p } else { y3 };
+    }
+}
+
+#[inline(never)]
+fn ntt_fwd_l1_iter(buf: &mut [f64], tw: &[f64], node: usize, p: f64, inv_p: f64) {
+    let sub_n = buf.len();
+    let mut b_loc = 1usize;
+    let mut step = sub_n;
+    while step > 4 {
+        for j in 0..b_loc {
+            let blk = node * b_loc + j;
+            let (w1, w2, w3) = unsafe {
+                (
+                    *tw.get_unchecked(blk),
+                    *tw.get_unchecked(2 * blk),
+                    *tw.get_unchecked(2 * blk + 1),
+                )
+            };
+            let base = j * step;
+            ntt_fwd_r4_pass(&mut buf[base..base + step], w1, w2, w3, p, inv_p, false);
+        }
+        b_loc <<= 2;
+        step >>= 2;
+    }
+    ntt_fwd_4_batch(buf, tw, node * b_loc, p, inv_p);
+}
+
+fn ntt_fwd_rec(buf: &mut [f64], tw: &[f64], node: usize, l1_cap: usize, p: f64, inv_p: f64) {
+    let n = buf.len();
+    if n <= 8 {
+        match n {
+            8 => {
+                let (s0, s1) = buf.split_at_mut(4);
+                let w = unsafe { *tw.get_unchecked(node) };
+                ntt_fwd_r2_slices(s0, s1, w, p, inv_p, false);
+                ntt_fwd_4_canon(s0, tw, 2 * node, p, inv_p);
+                ntt_fwd_4_canon(s1, tw, 2 * node + 1, p, inv_p);
+            }
+            4 => ntt_fwd_4_canon(buf, tw, node, p, inv_p),
+            2 => {
+                let u = buf[0];
+                let v = fma_mul_mod(buf[1], unsafe { *tw.get_unchecked(node) }, p, inv_p);
+                buf[0] = fma_add_mod(u, v, p);
+                buf[1] = fma_sub_mod(u, v, p);
+            }
+            _ => {}
+        }
+        return;
+    }
+    if (n.ilog2() & 1) != 0 {
+        let half = n >> 1;
+        let (s0, s1) = buf.split_at_mut(half);
+        let w = unsafe { *tw.get_unchecked(node) };
+        ntt_fwd_r2_slices(s0, s1, w, p, inv_p, false);
+        ntt_fwd_rec(s0, tw, 2 * node, l1_cap, p, inv_p);
+        ntt_fwd_rec(s1, tw, 2 * node + 1, l1_cap, p, inv_p);
+        return;
+    }
+    if n <= l1_cap {
+        ntt_fwd_l1_iter(buf, tw, node, p, inv_p);
+        return;
+    }
+    let (w1, w2, w3) = unsafe {
+        (
+            *tw.get_unchecked(node),
+            *tw.get_unchecked(2 * node),
+            *tw.get_unchecked(2 * node + 1),
+        )
+    };
+    ntt_fwd_r4_pass(buf, w1, w2, w3, p, inv_p, false);
+    let q = n >> 2;
+    let (s0, rest) = buf.split_at_mut(q);
+    let (s1, rest) = rest.split_at_mut(q);
+    let (s2, s3) = rest.split_at_mut(q);
+    let c = 4 * node;
+    ntt_fwd_rec(s0, tw, c, l1_cap, p, inv_p);
+    ntt_fwd_rec(s1, tw, c + 1, l1_cap, p, inv_p);
+    ntt_fwd_rec(s2, tw, c + 2, l1_cap, p, inv_p);
+    ntt_fwd_rec(s3, tw, c + 3, l1_cap, p, inv_p);
 }
 
 pub unsafe extern "C" fn ref_ntt_fwd(
@@ -1264,28 +2864,333 @@ pub unsafe extern "C" fn ref_ntt_fwd(
 ) {
     let n = n as usize;
     debug_assert!(n.is_power_of_two());
+    if n <= 1 {
+        return;
+    }
     let pr = unsafe { *prime };
-    let p = pr.p;
-    let inv_p = pr.inv_p;
+    let l1_cap = if pr.l1_sub == u64::MAX {
+        2048usize
+    } else {
+        (pr.l1_sub as usize).max(16)
+    };
+    let b = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+    let tw = unsafe { std::slice::from_raw_parts(twiddles, n) };
+    ntt_fwd_rec(b, tw, 1, l1_cap, pr.p, pr.inv_p);
+}
 
-    let mut b_blocks = 1usize;
-    let mut m = n >> 1;
-    while m >= 1 {
-        for j in 0..b_blocks {
-            let w = unsafe { *twiddles.add(b_blocks + j) };
-            let base = j * 2 * m;
-            for i in 0..m {
-                let u = unsafe { *buf.add(base + i) };
-                let x = unsafe { *buf.add(base + m + i) };
-                let v = fma_mul_mod(x, w, p, inv_p);
-                unsafe {
-                    *buf.add(base + i) = fma_add_mod(u, v, p);
-                    *buf.add(base + m + i) = fma_sub_mod(u, v, p);
-                }
+#[inline(always)]
+fn ntt_inv_r2_canon_slices(
+    s0: &mut [f64],
+    s1: &mut [f64],
+    w: f64,
+    scale: f64,
+    p: f64,
+    inv_p: f64,
+) {
+    let n = s0.len().min(s1.len());
+    if scale == 1.0 {
+        let wp = w * inv_p;
+        for i in 0..n {
+            let u = s0[i];
+            let v = s1[i];
+            let d = fma_reduce_signed(u - v, p, inv_p);
+            s0[i] = fma_canon(u + v, p, inv_p);
+            s1[i] = fma_fix_neg(fma_mul_shoup(d, w, wp, p), p);
+        }
+    } else {
+        let ws = fma_mul_mod(w, scale, p, inv_p);
+        let (scp, wsp) = (scale * inv_p, ws * inv_p);
+        for i in 0..n {
+            let u = s0[i];
+            let v = s1[i];
+            let s = fma_reduce_signed(u + v, p, inv_p);
+            let d = fma_reduce_signed(u - v, p, inv_p);
+            s0[i] = fma_fix_neg(fma_mul_shoup(s, scale, scp, p), p);
+            s1[i] = fma_fix_neg(fma_mul_shoup(d, ws, wsp, p), p);
+        }
+    }
+}
+
+#[inline(always)]
+fn ntt_inv_r4_signed_slices(
+    s0: &mut [f64],
+    s1: &mut [f64],
+    s2: &mut [f64],
+    s3: &mut [f64],
+    w1: f64,
+    w2: f64,
+    w3: f64,
+    p: f64,
+    inv_p: f64,
+) {
+    let q = s0.len().min(s1.len()).min(s2.len()).min(s3.len());
+    let (w1p, w2p, w3p) = (w1 * inv_p, w2 * inv_p, w3 * inv_p);
+    for i in 0..q {
+        let a0 = s0[i];
+        let a1 = s1[i];
+        let a2 = s2[i];
+        let a3 = s3[i];
+        let u0 = a0 + a1;
+        let u1 = fma_mul_shoup(a0 - a1, w2, w2p, p);
+        let u2 = a2 + a3;
+        let u3 = fma_mul_shoup(a2 - a3, w3, w3p, p);
+        let d2 = fma_reduce_signed(u0 - u2, p, inv_p);
+        s0[i] = fma_reduce_signed(u0 + u2, p, inv_p);
+        s1[i] = fma_reduce_signed(u1 + u3, p, inv_p);
+        s2[i] = fma_mul_shoup(d2, w1, w1p, p);
+        s3[i] = fma_mul_signed(u1 - u3, w1, p, inv_p);
+    }
+}
+
+#[inline(always)]
+fn ntt_inv_r4_signed(buf: &mut [f64], w1: f64, w2: f64, w3: f64, p: f64, inv_p: f64) {
+    let q = buf.len() >> 2;
+    let (s0, rest) = buf.split_at_mut(q);
+    let (s1, rest) = rest.split_at_mut(q);
+    let (s2, s3) = rest.split_at_mut(q);
+    ntt_inv_r4_signed_slices(s0, s1, s2, s3, w1, w2, w3, p, inv_p);
+}
+
+#[inline(always)]
+fn ntt_inv_r4_canon_slices(
+    s0: &mut [f64],
+    s1: &mut [f64],
+    s2: &mut [f64],
+    s3: &mut [f64],
+    w1: f64,
+    w2: f64,
+    w3: f64,
+    scale: f64,
+    p: f64,
+    inv_p: f64,
+) {
+    let q = s0.len().min(s1.len()).min(s2.len()).min(s3.len());
+    let (w2p, w3p) = (w2 * inv_p, w3 * inv_p);
+    if scale == 1.0 {
+        let w1p = w1 * inv_p;
+        for i in 0..q {
+            let a0 = s0[i];
+            let a1 = s1[i];
+            let a2 = s2[i];
+            let a3 = s3[i];
+            let u0 = a0 + a1;
+            let u1 = fma_mul_shoup(a0 - a1, w2, w2p, p);
+            let u2 = a2 + a3;
+            let u3 = fma_mul_shoup(a2 - a3, w3, w3p, p);
+            let d2 = fma_reduce_signed(u0 - u2, p, inv_p);
+            s0[i] = fma_canon(u0 + u2, p, inv_p);
+            s1[i] = fma_canon(u1 + u3, p, inv_p);
+            s2[i] = fma_fix_neg(fma_mul_shoup(d2, w1, w1p, p), p);
+            s3[i] = fma_fix_neg(fma_mul_signed(u1 - u3, w1, p, inv_p), p);
+        }
+    } else {
+        let w1s = fma_mul_mod(w1, scale, p, inv_p);
+        let (scp, w1sp) = (scale * inv_p, w1s * inv_p);
+        for i in 0..q {
+            let a0 = s0[i];
+            let a1 = s1[i];
+            let a2 = s2[i];
+            let a3 = s3[i];
+            let u0 = a0 + a1;
+            let u1 = fma_mul_shoup(a0 - a1, w2, w2p, p);
+            let u2 = a2 + a3;
+            let u3 = fma_mul_shoup(a2 - a3, w3, w3p, p);
+            let o0 = fma_reduce_signed(u0 + u2, p, inv_p);
+            let o1 = fma_reduce_signed(u1 + u3, p, inv_p);
+            let d2 = fma_reduce_signed(u0 - u2, p, inv_p);
+            s0[i] = fma_fix_neg(fma_mul_shoup(o0, scale, scp, p), p);
+            s1[i] = fma_fix_neg(fma_mul_shoup(o1, scale, scp, p), p);
+            s2[i] = fma_fix_neg(fma_mul_shoup(d2, w1s, w1sp, p), p);
+            s3[i] = fma_fix_neg(fma_mul_signed(u1 - u3, w1s, p, inv_p), p);
+        }
+    }
+}
+
+#[inline(always)]
+fn ntt_inv_r4_canon(
+    buf: &mut [f64],
+    w1: f64,
+    w2: f64,
+    w3: f64,
+    scale: f64,
+    p: f64,
+    inv_p: f64,
+) {
+    let q = buf.len() >> 2;
+    let (s0, rest) = buf.split_at_mut(q);
+    let (s1, rest) = rest.split_at_mut(q);
+    let (s2, s3) = rest.split_at_mut(q);
+    ntt_inv_r4_canon_slices(s0, s1, s2, s3, w1, w2, w3, scale, p, inv_p);
+}
+
+/// 4-point inverse butterfly for small sizes (`n == 4` or `n == 8`).
+#[inline(always)]
+fn ntt_inv_4(
+    buf: &mut [f64],
+    inv_tw: &[f64],
+    node: usize,
+    final_scale: Option<f64>,
+    p: f64,
+    inv_p: f64,
+) {
+    let (w1, w2, w3) = unsafe {
+        (
+            *inv_tw.get_unchecked(node),
+            *inv_tw.get_unchecked(2 * node),
+            *inv_tw.get_unchecked(2 * node + 1),
+        )
+    };
+    if let Some(sc) = final_scale {
+        ntt_inv_r4_canon(buf, w1, w2, w3, sc, p, inv_p);
+    } else {
+        ntt_inv_r4_signed(buf, w1, w2, w3, p, inv_p);
+    }
+}
+
+/// Vectorizable batch of initial 4-point inverse butterflies (`step == 4`).
+#[inline(always)]
+fn ntt_inv_4_batch_signed(buf: &mut [f64], inv_tw: &[f64], base_node: usize, p: f64, inv_p: f64) {
+    let b4 = buf.len() >> 2;
+    for j in 0..b4 {
+        let off = j * 4;
+        let nd = base_node + j;
+        let (w1, w2, w3) = unsafe {
+            (
+                *inv_tw.get_unchecked(nd),
+                *inv_tw.get_unchecked(2 * nd),
+                *inv_tw.get_unchecked(2 * nd + 1),
+            )
+        };
+        let u0 = buf[off] + buf[off + 1];
+        let u1 = fma_mul_signed(buf[off] - buf[off + 1], w2, p, inv_p);
+        let u2 = buf[off + 2] + buf[off + 3];
+        let u3 = fma_mul_signed(buf[off + 2] - buf[off + 3], w3, p, inv_p);
+        let d2 = fma_reduce_signed(u0 - u2, p, inv_p);
+        buf[off] = fma_reduce_signed(u0 + u2, p, inv_p);
+        buf[off + 1] = fma_reduce_signed(u1 + u3, p, inv_p);
+        buf[off + 2] = fma_mul_signed(d2, w1, p, inv_p);
+        buf[off + 3] = fma_mul_signed(u1 - u3, w1, p, inv_p);
+    }
+}
+
+#[inline(never)]
+fn ntt_inv_l1_iter(
+    buf: &mut [f64],
+    inv_tw: &[f64],
+    node: usize,
+    final_scale: Option<f64>,
+    p: f64,
+    inv_p: f64,
+) {
+    let sub_n = buf.len();
+    let b4 = sub_n >> 2;
+    ntt_inv_4_batch_signed(buf, inv_tw, node * b4, p, inv_p);
+    let mut step = 16usize;
+    while step <= sub_n {
+        let b_loc = sub_n / step;
+        if step == sub_n && let Some(sc) = final_scale {
+            let (w1, w2, w3) = unsafe {
+                (
+                    *inv_tw.get_unchecked(node),
+                    *inv_tw.get_unchecked(2 * node),
+                    *inv_tw.get_unchecked(2 * node + 1),
+                )
+            };
+            ntt_inv_r4_canon(buf, w1, w2, w3, sc, p, inv_p);
+        } else {
+            for j in 0..b_loc {
+                let blk = node * b_loc + j;
+                let (w1, w2, w3) = unsafe {
+                    (
+                        *inv_tw.get_unchecked(blk),
+                        *inv_tw.get_unchecked(2 * blk),
+                        *inv_tw.get_unchecked(2 * blk + 1),
+                    )
+                };
+                let base = j * step;
+                ntt_inv_r4_signed(&mut buf[base..base + step], w1, w2, w3, p, inv_p);
             }
         }
-        b_blocks <<= 1;
-        m >>= 1;
+        step <<= 2;
+    }
+}
+
+fn ntt_inv_rec(
+    buf: &mut [f64],
+    inv_tw: &[f64],
+    node: usize,
+    l1_cap: usize,
+    final_scale: Option<f64>,
+    p: f64,
+    inv_p: f64,
+) {
+    let n = buf.len();
+    if n <= 8 {
+        match n {
+            8 => {
+                let (s0, s1) = buf.split_at_mut(4);
+                ntt_inv_4(s0, inv_tw, 2 * node, None, p, inv_p);
+                ntt_inv_4(s1, inv_tw, 2 * node + 1, None, p, inv_p);
+                let w = unsafe { *inv_tw.get_unchecked(node) };
+                ntt_inv_r2_canon_slices(s0, s1, w, final_scale.unwrap_or(1.0), p, inv_p);
+            }
+            4 => ntt_inv_4(buf, inv_tw, node, final_scale, p, inv_p),
+            2 => {
+                let (u, v) = (buf[0], buf[1]);
+                let w = unsafe { *inv_tw.get_unchecked(node) };
+                let sum = fma_add_mod(u, v, p);
+                let diff = fma_sub_mod(u, v, p);
+                let sc = final_scale.unwrap_or(1.0);
+                if sc == 1.0 {
+                    buf[0] = sum;
+                    buf[1] = fma_mul_mod(diff, w, p, inv_p);
+                } else {
+                    buf[0] = fma_mul_mod(sum, sc, p, inv_p);
+                    buf[1] = fma_mul_mod(diff, fma_mul_mod(w, sc, p, inv_p), p, inv_p);
+                }
+            }
+            1 => {
+                if let Some(sc) = final_scale && sc != 1.0 {
+                    buf[0] = fma_mul_mod(buf[0], sc, p, inv_p);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if (n.ilog2() & 1) != 0 {
+        let half = n >> 1;
+        let (s0, s1) = buf.split_at_mut(half);
+        ntt_inv_rec(s0, inv_tw, 2 * node, l1_cap, None, p, inv_p);
+        ntt_inv_rec(s1, inv_tw, 2 * node + 1, l1_cap, None, p, inv_p);
+        let w = unsafe { *inv_tw.get_unchecked(node) };
+        ntt_inv_r2_canon_slices(s0, s1, w, final_scale.unwrap_or(1.0), p, inv_p);
+        return;
+    }
+    if n <= l1_cap {
+        ntt_inv_l1_iter(buf, inv_tw, node, final_scale, p, inv_p);
+        return;
+    }
+    let q = n >> 2;
+    let (s0, rest) = buf.split_at_mut(q);
+    let (s1, rest) = rest.split_at_mut(q);
+    let (s2, s3) = rest.split_at_mut(q);
+    let c = 4 * node;
+    ntt_inv_rec(s0, inv_tw, c, l1_cap, None, p, inv_p);
+    ntt_inv_rec(s1, inv_tw, c + 1, l1_cap, None, p, inv_p);
+    ntt_inv_rec(s2, inv_tw, c + 2, l1_cap, None, p, inv_p);
+    ntt_inv_rec(s3, inv_tw, c + 3, l1_cap, None, p, inv_p);
+    let (w1, w2, w3) = unsafe {
+        (
+            *inv_tw.get_unchecked(node),
+            *inv_tw.get_unchecked(2 * node),
+            *inv_tw.get_unchecked(2 * node + 1),
+        )
+    };
+    if let Some(sc) = final_scale {
+        ntt_inv_r4_canon(buf, w1, w2, w3, sc, p, inv_p);
+    } else {
+        ntt_inv_r4_signed(buf, w1, w2, w3, p, inv_p);
     }
 }
 
@@ -1318,35 +3223,99 @@ pub unsafe extern "C" fn ref_ntt_inv(
     }
     let n = n as usize;
     debug_assert!(n.is_power_of_two());
-    let p = pr.p;
-    let inv_p = pr.inv_p;
-
-    let mut m = 1usize;
-    while m < n {
-        let b_blocks = n / (2 * m);
-        for j in 0..b_blocks {
-            let w_inv = unsafe { *inv_twiddles.add(b_blocks + j) };
-            let base = j * 2 * m;
-            for i in 0..m {
-                let u = unsafe { *buf.add(base + i) };
-                let v = unsafe { *buf.add(base + m + i) };
-                let sum = fma_add_mod(u, v, p);
-                let diff = fma_sub_mod(u, v, p);
-                unsafe {
-                    *buf.add(base + i) = sum;
-                    *buf.add(base + m + i) = fma_mul_mod(diff, w_inv, p, inv_p);
-                }
-            }
-        }
-        m <<= 1;
+    if n == 0 {
+        return;
     }
+    let l1_cap = if pr.l1_sub == u64::MAX {
+        2048usize
+    } else {
+        (pr.l1_sub as usize).max(16)
+    };
+    let b = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+    let itw = unsafe { std::slice::from_raw_parts(inv_twiddles, n) };
+    ntt_inv_rec(b, itw, 1, l1_cap, Some(pr.scale), pr.p, pr.inv_p);
+}
 
-    if pr.scale != 1.0 {
-        for i in 0..n {
-            let v = unsafe { *buf.add(i) };
-            unsafe { *buf.add(i) = fma_mul_mod(v, pr.scale, p, inv_p) };
+#[inline(never)]
+fn ntt_fwd_cols_l1_iter(
+    buf: &mut [f64],
+    tw: &[f64],
+    sub_rows: usize,
+    cols: usize,
+    node: usize,
+    p: f64,
+    inv_p: f64,
+) {
+    let mut b_loc = 1usize;
+    let mut step = sub_rows;
+    while step >= 4 {
+        let canon = step == 4;
+        let step_el = step * cols;
+        for j in 0..b_loc {
+            let blk = node * b_loc + j;
+            let (w1, w2, w3) = unsafe {
+                (
+                    *tw.get_unchecked(blk),
+                    *tw.get_unchecked(2 * blk),
+                    *tw.get_unchecked(2 * blk + 1),
+                )
+            };
+            let base = j * step_el;
+            ntt_fwd_r4_pass(&mut buf[base..base + step_el], w1, w2, w3, p, inv_p, canon);
         }
+        b_loc <<= 2;
+        step >>= 2;
     }
+}
+
+fn ntt_fwd_cols_rec(
+    buf: &mut [f64],
+    tw: &[f64],
+    rows: usize,
+    cols: usize,
+    node: usize,
+    l1_rows_cap: usize,
+    p: f64,
+    inv_p: f64,
+) {
+    if rows <= 1 {
+        return;
+    }
+    if rows == 2 {
+        let (s0, s1) = buf.split_at_mut(cols);
+        ntt_fwd_r2_slices(s0, s1, unsafe { *tw.get_unchecked(node) }, p, inv_p, true);
+        return;
+    }
+    if (rows.ilog2() & 1) != 0 {
+        let half_rows = rows >> 1;
+        let (s0, s1) = buf.split_at_mut(half_rows * cols);
+        ntt_fwd_r2_slices(s0, s1, unsafe { *tw.get_unchecked(node) }, p, inv_p, false);
+        ntt_fwd_cols_rec(s0, tw, half_rows, cols, 2 * node, l1_rows_cap, p, inv_p);
+        ntt_fwd_cols_rec(s1, tw, half_rows, cols, 2 * node + 1, l1_rows_cap, p, inv_p);
+        return;
+    }
+    if rows <= l1_rows_cap {
+        ntt_fwd_cols_l1_iter(buf, tw, rows, cols, node, p, inv_p);
+        return;
+    }
+    let (w1, w2, w3) = unsafe {
+        (
+            *tw.get_unchecked(node),
+            *tw.get_unchecked(2 * node),
+            *tw.get_unchecked(2 * node + 1),
+        )
+    };
+    ntt_fwd_r4_pass(buf, w1, w2, w3, p, inv_p, false);
+    let q_rows = rows >> 2;
+    let q_el = q_rows * cols;
+    let (s0, rest) = buf.split_at_mut(q_el);
+    let (s1, rest) = rest.split_at_mut(q_el);
+    let (s2, s3) = rest.split_at_mut(q_el);
+    let c = 4 * node;
+    ntt_fwd_cols_rec(s0, tw, q_rows, cols, c, l1_rows_cap, p, inv_p);
+    ntt_fwd_cols_rec(s1, tw, q_rows, cols, c + 1, l1_rows_cap, p, inv_p);
+    ntt_fwd_cols_rec(s2, tw, q_rows, cols, c + 2, l1_rows_cap, p, inv_p);
+    ntt_fwd_cols_rec(s3, tw, q_rows, cols, c + 3, l1_rows_cap, p, inv_p);
 }
 
 pub unsafe extern "C" fn ref_ntt_fwd_cols(
@@ -1359,32 +3328,134 @@ pub unsafe extern "C" fn ref_ntt_fwd_cols(
     let rows = c.rows as usize;
     let cols = c.cols as usize;
     debug_assert!(rows.is_power_of_two());
+    if rows <= 1 || cols == 0 {
+        return;
+    }
     let pr = unsafe { *prime };
-    let p = pr.p;
-    let inv_p = pr.inv_p;
+    let l1_rows_cap = if c.l1_sub_rows == u64::MAX {
+        128usize
+    } else {
+        (c.l1_sub_rows as usize).max(4)
+    };
+    let b = unsafe { std::slice::from_raw_parts_mut(buf, rows * cols) };
+    let tw = unsafe { std::slice::from_raw_parts(twiddles, rows) };
+    ntt_fwd_cols_rec(b, tw, rows, cols, 1, l1_rows_cap, pr.p, pr.inv_p);
+}
 
-    let mut b_blocks = 1usize;
-    let mut m = rows >> 1;
-    while m >= 1 {
-        for j in 0..b_blocks {
-            let w = unsafe { *twiddles.add(b_blocks + j) };
-            let base_row = j * 2 * m;
-            for r in 0..m {
-                let r0 = (base_row + r) * cols;
-                let r1 = (base_row + m + r) * cols;
-                for c in 0..cols {
-                    let u = unsafe { *buf.add(r0 + c) };
-                    let x = unsafe { *buf.add(r1 + c) };
-                    let v = fma_mul_mod(x, w, p, inv_p);
-                    unsafe {
-                        *buf.add(r0 + c) = fma_add_mod(u, v, p);
-                        *buf.add(r1 + c) = fma_sub_mod(u, v, p);
-                    }
-                }
+#[inline(never)]
+fn ntt_inv_cols_l1_iter(
+    buf: &mut [f64],
+    inv_tw: &[f64],
+    sub_rows: usize,
+    cols: usize,
+    node: usize,
+    final_scale: Option<f64>,
+    p: f64,
+    inv_p: f64,
+) {
+    let mut step = 4usize;
+    while step <= sub_rows {
+        let b_loc = sub_rows / step;
+        let step_el = step * cols;
+        if step == sub_rows && let Some(sc) = final_scale {
+            let (w1, w2, w3) = unsafe {
+                (
+                    *inv_tw.get_unchecked(node),
+                    *inv_tw.get_unchecked(2 * node),
+                    *inv_tw.get_unchecked(2 * node + 1),
+                )
+            };
+            ntt_inv_r4_canon(buf, w1, w2, w3, sc, p, inv_p);
+        } else {
+            for j in 0..b_loc {
+                let blk = node * b_loc + j;
+                let (w1, w2, w3) = unsafe {
+                    (
+                        *inv_tw.get_unchecked(blk),
+                        *inv_tw.get_unchecked(2 * blk),
+                        *inv_tw.get_unchecked(2 * blk + 1),
+                    )
+                };
+                let base = j * step_el;
+                ntt_inv_r4_signed(&mut buf[base..base + step_el], w1, w2, w3, p, inv_p);
             }
         }
-        b_blocks <<= 1;
-        m >>= 1;
+        step <<= 2;
+    }
+}
+
+fn ntt_inv_cols_rec(
+    buf: &mut [f64],
+    inv_tw: &[f64],
+    rows: usize,
+    cols: usize,
+    node: usize,
+    l1_rows_cap: usize,
+    final_scale: Option<f64>,
+    p: f64,
+    inv_p: f64,
+) {
+    if rows <= 1 {
+        if rows == 1 && let Some(sc) = final_scale && sc != 1.0 {
+            let scp = sc * inv_p;
+            for x in &mut buf[..cols] {
+                *x = fma_fix_neg(fma_mul_shoup(*x, sc, scp, p), p);
+            }
+        }
+        return;
+    }
+    if rows == 2 {
+        let (s0, s1) = buf.split_at_mut(cols);
+        ntt_inv_r2_canon_slices(
+            s0,
+            s1,
+            unsafe { *inv_tw.get_unchecked(node) },
+            final_scale.unwrap_or(1.0),
+            p,
+            inv_p,
+        );
+        return;
+    }
+    if (rows.ilog2() & 1) != 0 {
+        let half_rows = rows >> 1;
+        let (s0, s1) = buf.split_at_mut(half_rows * cols);
+        ntt_inv_cols_rec(s0, inv_tw, half_rows, cols, 2 * node, l1_rows_cap, None, p, inv_p);
+        ntt_inv_cols_rec(s1, inv_tw, half_rows, cols, 2 * node + 1, l1_rows_cap, None, p, inv_p);
+        ntt_inv_r2_canon_slices(
+            s0,
+            s1,
+            unsafe { *inv_tw.get_unchecked(node) },
+            final_scale.unwrap_or(1.0),
+            p,
+            inv_p,
+        );
+        return;
+    }
+    if rows <= l1_rows_cap {
+        ntt_inv_cols_l1_iter(buf, inv_tw, rows, cols, node, final_scale, p, inv_p);
+        return;
+    }
+    let q_rows = rows >> 2;
+    let q_el = q_rows * cols;
+    let (s0, rest) = buf.split_at_mut(q_el);
+    let (s1, rest) = rest.split_at_mut(q_el);
+    let (s2, s3) = rest.split_at_mut(q_el);
+    let c = 4 * node;
+    ntt_inv_cols_rec(s0, inv_tw, q_rows, cols, c, l1_rows_cap, None, p, inv_p);
+    ntt_inv_cols_rec(s1, inv_tw, q_rows, cols, c + 1, l1_rows_cap, None, p, inv_p);
+    ntt_inv_cols_rec(s2, inv_tw, q_rows, cols, c + 2, l1_rows_cap, None, p, inv_p);
+    ntt_inv_cols_rec(s3, inv_tw, q_rows, cols, c + 3, l1_rows_cap, None, p, inv_p);
+    let (w1, w2, w3) = unsafe {
+        (
+            *inv_tw.get_unchecked(node),
+            *inv_tw.get_unchecked(2 * node),
+            *inv_tw.get_unchecked(2 * node + 1),
+        )
+    };
+    if let Some(sc) = final_scale {
+        ntt_inv_r4_canon(buf, w1, w2, w3, sc, p, inv_p);
+    } else {
+        ntt_inv_r4_signed(buf, w1, w2, w3, p, inv_p);
     }
 }
 
@@ -1398,41 +3469,18 @@ pub unsafe extern "C" fn ref_ntt_inv_cols(
     let rows = c.rows as usize;
     let cols = c.cols as usize;
     debug_assert!(rows.is_power_of_two());
+    if rows == 0 || cols == 0 {
+        return;
+    }
     let pr = unsafe { *prime };
-    let p = pr.p;
-    let inv_p = pr.inv_p;
-
-    let mut m = 1usize;
-    while m < rows {
-        let b_blocks = rows / (2 * m);
-        for j in 0..b_blocks {
-            let w_inv = unsafe { *inv_twiddles.add(b_blocks + j) };
-            let base_row = j * 2 * m;
-            for r in 0..m {
-                let r0 = (base_row + r) * cols;
-                let r1 = (base_row + m + r) * cols;
-                for c in 0..cols {
-                    let u = unsafe { *buf.add(r0 + c) };
-                    let v = unsafe { *buf.add(r1 + c) };
-                    let sum = fma_add_mod(u, v, p);
-                    let diff = fma_sub_mod(u, v, p);
-                    unsafe {
-                        *buf.add(r0 + c) = sum;
-                        *buf.add(r1 + c) = fma_mul_mod(diff, w_inv, p, inv_p);
-                    }
-                }
-            }
-        }
-        m <<= 1;
-    }
-
-    if pr.scale != 1.0 {
-        let total = rows * cols;
-        for i in 0..total {
-            let v = unsafe { *buf.add(i) };
-            unsafe { *buf.add(i) = fma_mul_mod(v, pr.scale, p, inv_p) };
-        }
-    }
+    let l1_rows_cap = if c.l1_sub_rows == u64::MAX {
+        128usize
+    } else {
+        (c.l1_sub_rows as usize).max(4)
+    };
+    let b = unsafe { std::slice::from_raw_parts_mut(buf, rows * cols) };
+    let itw = unsafe { std::slice::from_raw_parts(inv_twiddles, rows) };
+    ntt_inv_cols_rec(b, itw, rows, cols, 1, l1_rows_cap, Some(pr.scale), pr.p, pr.inv_p);
 }
 
 pub unsafe extern "C" fn ref_ntt_pmul(
@@ -1443,27 +3491,76 @@ pub unsafe extern "C" fn ref_ntt_pmul(
 ) {
     let c = unsafe { *cfg };
     let n = c.n as usize;
+    if n == 0 {
+        return;
+    }
+    let (p, inv_p) = (c.p, c.inv_p);
     if c.sub_second != 0 {
         let cols = c.sub_second as usize;
         debug_assert!(cols > 0 && n.is_multiple_of(cols));
         let rows = n / cols;
-        for r in 0..rows {
-            let sf = unsafe { *b.add(r) };
-            let base = r * cols;
-            for col in 0..cols {
-                let idx = base + col;
-                let tv = unsafe { *dst.add(idx) };
-                let av = unsafe { *a.add(idx) };
-                let t = fma_mul_mod(tv, av, c.p, c.inv_p);
-                unsafe { *dst.add(idx) = fma_mul_mod(t, sf, c.p, c.inv_p) };
+        if ptrs_disjoint(dst, a, n) && ptrs_disjoint(dst, b, rows) {
+            let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+            let as_ = unsafe { std::slice::from_raw_parts(a, n) };
+            let bs = unsafe { std::slice::from_raw_parts(b, rows) };
+            for r in 0..rows {
+                let sf = bs[r];
+                let sfp = sf * inv_p;
+                let base = r * cols;
+                let dr = &mut d[base..base + cols];
+                let ar = &as_[base..base + cols];
+                for i in 0..cols {
+                    let t = fma_mul_signed(dr[i], ar[i], p, inv_p);
+                    dr[i] = fma_fix_neg(fma_mul_shoup(t, sf, sfp, p), p);
+                }
+            }
+        } else {
+            for r in 0..rows {
+                let sf = unsafe { *b.add(r) };
+                let sfp = sf * inv_p;
+                let base = r * cols;
+                for col in 0..cols {
+                    let idx = base + col;
+                    unsafe {
+                        let t = fma_mul_signed(*dst.add(idx), *a.add(idx), p, inv_p);
+                        *dst.add(idx) = fma_fix_neg(fma_mul_shoup(t, sf, sfp, p), p);
+                    }
+                }
             }
         }
         return;
     }
-    for i in 0..n {
-        let av = unsafe { *a.add(i) };
-        let bv = unsafe { *b.add(i) };
-        unsafe { *dst.add(i) = fma_mul_mod(av, bv, c.p, c.inv_p) };
+    if dst == a as *mut f64 && a == b {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        for x in d.iter_mut() {
+            let v = *x;
+            *x = fma_fix_neg(fma_mul_signed(v, v, p, inv_p), p);
+        }
+    } else if dst == a as *mut f64 && ptrs_disjoint(dst, b, n) {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        let bs = unsafe { std::slice::from_raw_parts(b, n) };
+        for i in 0..n {
+            d[i] = fma_fix_neg(fma_mul_signed(d[i], bs[i], p, inv_p), p);
+        }
+    } else if dst == b as *mut f64 && ptrs_disjoint(dst, a, n) {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        let as_ = unsafe { std::slice::from_raw_parts(a, n) };
+        for i in 0..n {
+            d[i] = fma_fix_neg(fma_mul_signed(as_[i], d[i], p, inv_p), p);
+        }
+    } else if ptrs_disjoint(dst, a, n) && ptrs_disjoint(dst, b, n) {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        let as_ = unsafe { std::slice::from_raw_parts(a, n) };
+        let bs = unsafe { std::slice::from_raw_parts(b, n) };
+        for i in 0..n {
+            d[i] = fma_fix_neg(fma_mul_signed(as_[i], bs[i], p, inv_p), p);
+        }
+    } else {
+        for i in 0..n {
+            unsafe {
+                *dst.add(i) = fma_mul_mod(*a.add(i), *b.add(i), p, inv_p);
+            }
+        }
     }
 }
 
@@ -1475,30 +3572,128 @@ pub unsafe extern "C" fn ref_ntt_pmuladd(
     let [a1, b1, a2, b2] = unsafe { *ptrs };
     let c = unsafe { *cfg };
     let n = c.n as usize;
-    for i in 0..n {
-        let p1 = if b1.is_null() {
-            unsafe { *a1.add(i) }
-        } else {
-            fma_mul_mod(unsafe { *a1.add(i) }, unsafe { *b1.add(i) }, c.p, c.inv_p)
-        };
-        let p2 = fma_mul_mod(unsafe { *a2.add(i) }, unsafe { *b2.add(i) }, c.p, c.inv_p);
-        let res = if c.sub_second != 0 {
-            fma_sub_mod(p1, p2, c.p)
-        } else {
-            fma_add_mod(p1, p2, c.p)
-        };
-        unsafe { *dst.add(i) = res };
+    if n == 0 {
+        return;
     }
-}
+    let (p, inv_p) = (c.p, c.inv_p);
+    let sub = c.sub_second != 0;
+    if b1.is_null() {
+        if dst == a1 as *mut f64 && ptrs_disjoint(dst, a2, n) && ptrs_disjoint(dst, b2, n) {
+            let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+            let sa2 = unsafe { std::slice::from_raw_parts(a2, n) };
+            let sb2 = unsafe { std::slice::from_raw_parts(b2, n) };
+            if sub {
+                for i in 0..n {
+                    let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                    let s = d[i] - p2;
+                    let s = if s >= p { s - p } else { s };
+                    d[i] = if s < 0.0 { s + p } else { s };
+                }
+            } else {
+                for i in 0..n {
+                    let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                    let s = d[i] + p2;
+                    let s = if s >= p { s - p } else { s };
+                    d[i] = if s < 0.0 { s + p } else { s };
+                }
+            }
+            return;
+        }
+        if ptrs_disjoint(dst, a1, n) && ptrs_disjoint(dst, a2, n) && ptrs_disjoint(dst, b2, n) {
+            let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+            let sa1 = unsafe { std::slice::from_raw_parts(a1, n) };
+            let sa2 = unsafe { std::slice::from_raw_parts(a2, n) };
+            let sb2 = unsafe { std::slice::from_raw_parts(b2, n) };
+            if sub {
+                for i in 0..n {
+                    let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                    let s = sa1[i] - p2;
+                    let s = if s >= p { s - p } else { s };
+                    d[i] = if s < 0.0 { s + p } else { s };
+                }
+            } else {
+                for i in 0..n {
+                    let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                    let s = sa1[i] + p2;
+                    let s = if s >= p { s - p } else { s };
+                    d[i] = if s < 0.0 { s + p } else { s };
+                }
+            }
+            return;
+        }
+        for i in 0..n {
+            unsafe {
+                let p1 = *a1.add(i);
+                let p2 = fma_mul_mod(*a2.add(i), *b2.add(i), p, inv_p);
+                *dst.add(i) = if sub {
+                    fma_sub_mod(p1, p2, p)
+                } else {
+                    fma_add_mod(p1, p2, p)
+                };
+            }
+        }
+        return;
+    }
 
-#[inline]
-fn big_add_mul_u64(acc: &mut [u64], prod_words: &[u64], v: u64) {
-    let mut carry = 0u128;
-    let mul = v as u128;
-    for i in 0..prod_words.len() {
-        let p = (prod_words[i] as u128) * mul + (acc[i] as u128) + carry;
-        acc[i] = p as u64;
-        carry = p >> 64;
+    if ptrs_disjoint(dst, a1, n)
+        && ptrs_disjoint(dst, b1, n)
+        && ptrs_disjoint(dst, a2, n)
+        && ptrs_disjoint(dst, b2, n)
+    {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        let sa1 = unsafe { std::slice::from_raw_parts(a1, n) };
+        let sb1 = unsafe { std::slice::from_raw_parts(b1, n) };
+        let sa2 = unsafe { std::slice::from_raw_parts(a2, n) };
+        let sb2 = unsafe { std::slice::from_raw_parts(b2, n) };
+        if sub {
+            for i in 0..n {
+                let p1 = fma_mul_signed(sa1[i], sb1[i], p, inv_p);
+                let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                d[i] = fma_canon(p1 - p2, p, inv_p);
+            }
+        } else {
+            for i in 0..n {
+                let p1 = fma_mul_signed(sa1[i], sb1[i], p, inv_p);
+                let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                d[i] = fma_canon(p1 + p2, p, inv_p);
+            }
+        }
+        return;
+    }
+    if dst == a1 as *mut f64
+        && ptrs_disjoint(dst, b1, n)
+        && ptrs_disjoint(dst, a2, n)
+        && ptrs_disjoint(dst, b2, n)
+    {
+        let d = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        let sb1 = unsafe { std::slice::from_raw_parts(b1, n) };
+        let sa2 = unsafe { std::slice::from_raw_parts(a2, n) };
+        let sb2 = unsafe { std::slice::from_raw_parts(b2, n) };
+        if sub {
+            for i in 0..n {
+                let p1 = fma_mul_signed(d[i], sb1[i], p, inv_p);
+                let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                d[i] = fma_canon(p1 - p2, p, inv_p);
+            }
+        } else {
+            for i in 0..n {
+                let p1 = fma_mul_signed(d[i], sb1[i], p, inv_p);
+                let p2 = fma_mul_signed(sa2[i], sb2[i], p, inv_p);
+                d[i] = fma_canon(p1 + p2, p, inv_p);
+            }
+        }
+        return;
+    }
+    for i in 0..n {
+        unsafe {
+            let p1 = fma_mul_mod(*a1.add(i), *b1.add(i), p, inv_p);
+            let p2 = fma_mul_mod(*a2.add(i), *b2.add(i), p, inv_p);
+            *dst.add(i) = if sub {
+                fma_sub_mod(p1, p2, p)
+            } else {
+                fma_add_mod(p1, p2, p)
+            };
+        }
     }
 }
 
@@ -1590,6 +3785,362 @@ pub unsafe extern "C" fn ref_ntt_crt(
     0
 }
 
+/// Register-resident limb emission and arithmetic right shift for compile-time `W` and `FW = b >> 6`.
+#[inline(always)]
+unsafe fn crt_emit_and_shift_fw<const W: usize, const FW: usize>(
+    cv: &[u64; W],
+    carry: &mut [u64; W],
+    rem_bits: usize,
+    rem_mask: u64,
+    out_limbs: *mut u64,
+    out_len: usize,
+    bit_buf: &mut u128,
+    bit_cnt: &mut usize,
+    limb_idx: &mut usize,
+) {
+    for w in 0..FW {
+        let word = cv[w];
+        if *bit_cnt == 0 {
+            if *limb_idx < out_len {
+                unsafe { *out_limbs.add(*limb_idx) = word };
+            }
+            *limb_idx += 1;
+        } else {
+            let combined = *bit_buf | ((word as u128) << *bit_cnt);
+            if *limb_idx < out_len {
+                unsafe { *out_limbs.add(*limb_idx) = combined as u64 };
+            }
+            *limb_idx += 1;
+            *bit_buf = (word as u128) >> (64 - *bit_cnt);
+        }
+    }
+    if rem_bits > 0 && FW < W {
+        let part = cv[FW] & rem_mask;
+        *bit_buf |= (part as u128) << *bit_cnt;
+        *bit_cnt += rem_bits;
+        if *bit_cnt >= 64 {
+            if *limb_idx < out_len {
+                unsafe { *out_limbs.add(*limb_idx) = *bit_buf as u64 };
+            }
+            *limb_idx += 1;
+            *bit_buf >>= 64;
+            *bit_cnt -= 64;
+        }
+    }
+    let sign_fill = ((cv[W - 1] as i64) >> 63) as u64;
+    for w in 0..W {
+        let lo = if w + FW < W { cv[w + FW] } else { sign_fill };
+        let hi = if w + FW + 1 < W { cv[w + FW + 1] } else { sign_fill };
+        let pair = (lo as u128) | ((hi as u128) << 64);
+        carry[w] = (pair >> rem_bits) as u64;
+    }
+}
+
+#[inline(always)]
+unsafe fn crt_recombine_chunk<const K: usize, const W: usize, const FW: usize>(
+    v_u64: &[[u64; 64]; K],
+    len: usize,
+    pp: &[[u64; W]; K],
+    p_tot: &[u64; W],
+    signed: bool,
+    top_half: u64,
+    rem_bits: usize,
+    rem_mask: u64,
+    carry: &mut [u64; W],
+    out_limbs: *mut u64,
+    out_len: usize,
+    bit_buf: &mut u128,
+    bit_cnt: &mut usize,
+    limb_idx: &mut usize,
+) {
+    // Column-wise `u128` accumulation: each `v_i < 2^50` and `pp[i][w] < 2^64`, so each term is
+    // `< 2^114` and up to `K <= 18` terms plus incoming 55-bit carry sum strictly below `2^119`,
+    // eliminating all inner-loop carry chains across primes `i = 1..K`.
+    for k in 0..len {
+        let mut cv = [0u64; W];
+        let mut acc: u128 = v_u64[0][k] as u128;
+        for i in 1..K {
+            acc += (v_u64[i][k] as u128) * (pp[i][0] as u128);
+        }
+        cv[0] = acc as u64;
+        acc >>= 64;
+        for w in 1..W {
+            let i_start = ((w * 64) / 53 + 1).min(K);
+            for i in i_start..K {
+                acc += (v_u64[i][k] as u128) * (pp[i][w] as u128);
+            }
+            cv[w] = acc as u64;
+            acc >>= 64;
+        }
+        if signed && v_u64[K - 1][k] > top_half {
+            let mut borrow = false;
+            for w in 0..W {
+                let (d, b) = cv[w].borrowing_sub(p_tot[w], borrow);
+                cv[w] = d;
+                borrow = b;
+            }
+        }
+        let mut c_add = false;
+        for w in 0..W {
+            let (s, c) = cv[w].carrying_add(carry[w], c_add);
+            cv[w] = s;
+            c_add = c;
+        }
+        unsafe {
+            crt_emit_and_shift_fw::<W, FW>(
+                &cv, carry, rem_bits, rem_mask, out_limbs, out_len, bit_buf, bit_cnt, limb_idx,
+            );
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn ntt_crt_fixed<const K: usize, const W: usize>(
+    out_limbs: *mut u64,
+    residues: *const *const f64,
+    cfg: *mut NttCrtCfg,
+) -> u64 {
+    const CHUNK: usize = 64;
+    let c = unsafe { &mut *cfg };
+    let count = c.count as usize;
+    let b = c.coeff_bits as usize;
+    let out_len = c.out_limbs as usize;
+
+    let mut primes = [0.0f64; K];
+    let mut inv_primes = [0.0f64; K];
+    let mut garner_inv = [0.0f64; K];
+    let mut garner_inv_p = [0.0f64; K];
+    let mut res_ptrs = [std::ptr::null::<f64>(); K];
+    for i in 0..K {
+        primes[i] = unsafe { *c.primes.add(i) };
+        inv_primes[i] = unsafe { *c.inv_primes.add(i) };
+        garner_inv[i] = unsafe { *c.garner_inv.add(i) };
+        garner_inv_p[i] = garner_inv[i] * inv_primes[i];
+        res_ptrs[i] = unsafe { *residues.add(i) };
+    }
+
+    let mut p_mod = [[0.0f64; K]; K];
+    let mut p_mod_p = [[0.0f64; K]; K];
+    for i in 1..K {
+        let pi = primes[i];
+        let ip = inv_primes[i];
+        for j in 0..i {
+            let pj = primes[j];
+            let pm = if pj >= pi { pj - pi } else { pj };
+            p_mod[i][j] = pm;
+            p_mod_p[i][j] = pm * ip;
+        }
+    }
+
+    let mut pp = [[0u64; W]; K];
+    let mut p_tot = [0u64; W];
+    for i in 1..K {
+        for w in 0..W {
+            pp[i][w] = unsafe { *c.prefix_prods.add(i * W + w) };
+        }
+    }
+    for w in 0..W {
+        p_tot[w] = unsafe { *c.prefix_prods.add(K * W + w) };
+    }
+
+    let mut carry = [0u64; W];
+    if !c.carry_limbs.is_null() {
+        for w in 0..W {
+            carry[w] = unsafe { *c.carry_limbs.add(w) };
+        }
+    }
+
+    let signed = c.signed != 0;
+    let top_half = f64_to_u64_52(primes[K - 1]) >> 1;
+    let full_words = b >> 6;
+    let rem_bits = b & 63;
+    let rem_mask = if rem_bits == 0 { 0u64 } else { (1u64 << rem_bits) - 1 };
+
+    let mut bit_buf: u128 = 0;
+    let mut bit_cnt: usize = 0;
+    let mut limb_idx: usize = 0;
+
+    let mut v_f64 = [[0.0f64; CHUNK]; K];
+    let mut v_u64 = [[0u64; CHUNK]; K];
+    let mut acc = [0.0f64; CHUNK];
+
+    let mut base = 0usize;
+    while base < count {
+        let len = (count - base).min(CHUNK);
+
+        let r0 = unsafe { std::slice::from_raw_parts(res_ptrs[0].add(base), len) };
+        for k in 0..len {
+            let x = r0[k];
+            v_f64[0][k] = x;
+            v_u64[0][k] = f64_to_u64_52(x);
+        }
+
+        // Vectorized Garner across all `len` coefficients: outer loop over `j`, unit-stride inner
+        // loop over `k`. Because `|fma_mul_shoup(acc, pm, pmp, pi)| < pi` for `|acc| < 2*pi` and
+        // `0 <= vj_m < pi`, `acc` stays strictly in `(-pi, 2*pi)` with zero extra reductions.
+        for i in 1..K {
+            let pi = primes[i];
+            let ip = inv_primes[i];
+            let gi = garner_inv[i];
+            let gip = garner_inv_p[i];
+            let ri = unsafe { std::slice::from_raw_parts(res_ptrs[i].add(base), len) };
+            let (prev_v, cur_v_all) = v_f64.split_at_mut(i);
+            let cur_v = &mut cur_v_all[0];
+            let cur_u = &mut v_u64[i];
+            let pv_top = &prev_v[i - 1];
+            if primes[i - 1] < pi {
+                for k in 0..len {
+                    acc[k] = pv_top[k];
+                }
+            } else {
+                for k in 0..len {
+                    let x = pv_top[k];
+                    acc[k] = if x >= pi { x - pi } else { x };
+                }
+            }
+            for j in (0..(i - 1)).rev() {
+                let pm = p_mod[i][j];
+                let pmp = p_mod_p[i][j];
+                let pv = &prev_v[j];
+                if primes[j] < pi {
+                    for k in 0..len {
+                        acc[k] = fma_mul_shoup(acc[k], pm, pmp, pi) + pv[k];
+                    }
+                } else {
+                    for k in 0..len {
+                        let vj = pv[k];
+                        let vj_m = if vj >= pi { vj - pi } else { vj };
+                        acc[k] = fma_mul_shoup(acc[k], pm, pmp, pi) + vj_m;
+                    }
+                }
+            }
+            for k in 0..len {
+                let diff = fma_reduce_signed(ri[k] - acc[k], pi, ip);
+                let vi = fma_fix_neg(fma_mul_shoup(diff, gi, gip, pi), pi);
+                cur_v[k] = vi;
+                cur_u[k] = f64_to_u64_52(vi);
+            }
+        }
+
+        match full_words {
+            0 => unsafe {
+                crt_recombine_chunk::<K, W, 0>(
+                    &v_u64, len, &pp, &p_tot, signed, top_half, rem_bits, rem_mask,
+                    &mut carry, out_limbs, out_len, &mut bit_buf, &mut bit_cnt, &mut limb_idx,
+                );
+            },
+            1 => unsafe {
+                crt_recombine_chunk::<K, W, 1>(
+                    &v_u64, len, &pp, &p_tot, signed, top_half, rem_bits, rem_mask,
+                    &mut carry, out_limbs, out_len, &mut bit_buf, &mut bit_cnt, &mut limb_idx,
+                );
+            },
+            2 => unsafe {
+                crt_recombine_chunk::<K, W, 2>(
+                    &v_u64, len, &pp, &p_tot, signed, top_half, rem_bits, rem_mask,
+                    &mut carry, out_limbs, out_len, &mut bit_buf, &mut bit_cnt, &mut limb_idx,
+                );
+            },
+            3 => unsafe {
+                crt_recombine_chunk::<K, W, 3>(
+                    &v_u64, len, &pp, &p_tot, signed, top_half, rem_bits, rem_mask,
+                    &mut carry, out_limbs, out_len, &mut bit_buf, &mut bit_cnt, &mut limb_idx,
+                );
+            },
+            4 => unsafe {
+                crt_recombine_chunk::<K, W, 4>(
+                    &v_u64, len, &pp, &p_tot, signed, top_half, rem_bits, rem_mask,
+                    &mut carry, out_limbs, out_len, &mut bit_buf, &mut bit_cnt, &mut limb_idx,
+                );
+            },
+            _ => {
+                for k in 0..len {
+                    let mut cv = [0u64; W];
+                    cv[0] = v_u64[0][k];
+                    for i in 1..K {
+                        let mul = v_u64[i][k] as u128;
+                        let max_w = (i * 53).div_ceil(64).min(W);
+                        let mut cy = 0u128;
+                        for w in 0..W {
+                            if w < max_w {
+                                let prod = (pp[i][w] as u128) * mul + (cv[w] as u128) + cy;
+                                cv[w] = prod as u64;
+                                cy = prod >> 64;
+                            } else {
+                                let s = (cv[w] as u128) + cy;
+                                cv[w] = s as u64;
+                                cy = s >> 64;
+                            }
+                        }
+                    }
+                    if signed && v_u64[K - 1][k] > top_half {
+                        big_sub_assign(&mut cv, &p_tot);
+                    }
+                    big_add_signed(&mut cv, &carry);
+                    for w in 0..full_words {
+                        let word = cv[w];
+                        if bit_cnt == 0 {
+                            if limb_idx < out_len {
+                                unsafe { *out_limbs.add(limb_idx) = word };
+                            }
+                            limb_idx += 1;
+                        } else {
+                            let combined = bit_buf | ((word as u128) << bit_cnt);
+                            if limb_idx < out_len {
+                                unsafe { *out_limbs.add(limb_idx) = combined as u64 };
+                            }
+                            limb_idx += 1;
+                            bit_buf = (word as u128) >> (64 - bit_cnt);
+                        }
+                    }
+                    if rem_bits > 0 {
+                        let part = cv[full_words] & rem_mask;
+                        bit_buf |= (part as u128) << bit_cnt;
+                        bit_cnt += rem_bits;
+                        if bit_cnt >= 64 {
+                            if limb_idx < out_len {
+                                unsafe { *out_limbs.add(limb_idx) = bit_buf as u64 };
+                            }
+                            limb_idx += 1;
+                            bit_buf >>= 64;
+                            bit_cnt -= 64;
+                        }
+                    }
+                    big_ashr(&cv, &mut carry, b);
+                }
+            }
+        }
+        base += len;
+    }
+
+    let bit_pos = count * b;
+    if bit_cnt > 0 && limb_idx < out_len {
+        unsafe { *out_limbs.add(limb_idx) = bit_buf as u64 };
+        limb_idx += 1;
+    }
+    if limb_idx < out_len {
+        unsafe { std::ptr::write_bytes(out_limbs.add(limb_idx), 0, out_len - limb_idx) };
+    }
+
+    if !c.carry_limbs.is_null() {
+        for w in 0..W {
+            unsafe { *c.carry_limbs.add(w) = carry[w] };
+        }
+    } else if c.wrap_cyclic != 0 {
+        fold_cyclic_carry(out_limbs, out_len, bit_pos, &carry);
+    } else {
+        let rem_out_bits = out_len.saturating_sub(bit_pos >> 6) * 64 + 64;
+        let max_flush = rem_out_bits.min(W * 64);
+        if max_flush > 0 && bit_pos < out_len * 64 {
+            let width = (out_len * 64 - bit_pos).min(max_flush);
+            write_bits_from_words(out_limbs, out_len, bit_pos, width, &carry);
+        }
+    }
+
+    let mut dummy = [0u64; 3];
+    unsafe { ref_check_n(out_limbs, c.out_limbs, &mut dummy, 0) }
+}
+
 unsafe fn ref_ntt_crt_one(
     out_limbs: *mut u64,
     residues: *const *const f64,
@@ -1597,12 +4148,32 @@ unsafe fn ref_ntt_crt_one(
 ) -> u64 {
     let c = unsafe { &mut *cfg };
     let k_primes = c.k_primes as usize;
-    let count = c.count as usize;
-    let b = c.coeff_bits as usize;
-    let out_len = c.out_limbs as usize;
     let k_words = c.k_words as usize;
     debug_assert!(k_primes >= 1 && k_primes <= 18 && k_words >= 2 && k_words <= 18);
 
+    match (k_primes, k_words) {
+        (2, 2) => return unsafe { ntt_crt_fixed::<2, 2>(out_limbs, residues, cfg) },
+        (2, 3) => return unsafe { ntt_crt_fixed::<2, 3>(out_limbs, residues, cfg) },
+        (3, 3) => return unsafe { ntt_crt_fixed::<3, 3>(out_limbs, residues, cfg) },
+        (3, 4) => return unsafe { ntt_crt_fixed::<3, 4>(out_limbs, residues, cfg) },
+        (4, 4) => return unsafe { ntt_crt_fixed::<4, 4>(out_limbs, residues, cfg) },
+        (4, 5) => return unsafe { ntt_crt_fixed::<4, 5>(out_limbs, residues, cfg) },
+        (5, 4) => return unsafe { ntt_crt_fixed::<5, 4>(out_limbs, residues, cfg) },
+        (5, 5) => return unsafe { ntt_crt_fixed::<5, 5>(out_limbs, residues, cfg) },
+        (6, 5) => return unsafe { ntt_crt_fixed::<6, 5>(out_limbs, residues, cfg) },
+        (6, 6) => return unsafe { ntt_crt_fixed::<6, 6>(out_limbs, residues, cfg) },
+        (7, 6) => return unsafe { ntt_crt_fixed::<7, 6>(out_limbs, residues, cfg) },
+        (8, 7) => return unsafe { ntt_crt_fixed::<8, 7>(out_limbs, residues, cfg) },
+        (9, 8) => return unsafe { ntt_crt_fixed::<9, 8>(out_limbs, residues, cfg) },
+        (10, 8) => return unsafe { ntt_crt_fixed::<10, 8>(out_limbs, residues, cfg) },
+        (11, 9) => return unsafe { ntt_crt_fixed::<11, 9>(out_limbs, residues, cfg) },
+        (12, 10) => return unsafe { ntt_crt_fixed::<12, 10>(out_limbs, residues, cfg) },
+        _ => {}
+    }
+
+    let count = c.count as usize;
+    let b = c.coeff_bits as usize;
+    let out_len = c.out_limbs as usize;
     let primes = unsafe { std::slice::from_raw_parts(c.primes, k_primes) };
     let inv_primes = unsafe { std::slice::from_raw_parts(c.inv_primes, k_primes) };
     let garner_inv = unsafe { std::slice::from_raw_parts(c.garner_inv, k_primes) };
@@ -1610,66 +4181,165 @@ unsafe fn ref_ntt_crt_one(
         unsafe { std::slice::from_raw_parts(c.prefix_prods, (k_primes + 1) * k_words) };
     let res_ptrs = unsafe { std::slice::from_raw_parts(residues, k_primes) };
 
-    for i in 0..out_len {
-        unsafe { *out_limbs.add(i) = 0 };
+    let mut p_mod = [[0.0f64; 18]; 18];
+    let mut p_mod_p = [[0.0f64; 18]; 18];
+    let mut garner_inv_p = [0.0f64; 18];
+    for i in 1..k_primes {
+        let pi = primes[i];
+        let ip = inv_primes[i];
+        garner_inv_p[i] = garner_inv[i] * ip;
+        for j in 0..i {
+            let pj = primes[j];
+            let pm = if pj >= pi { pj - pi } else { pj };
+            p_mod[i][j] = pm;
+            p_mod_p[i][j] = pm * ip;
+        }
+    }
+    let mut prod_active_w = [1usize; 18];
+    for i in 1..k_primes {
+        let sl = &prefix_prods[i * k_words..(i + 1) * k_words];
+        let mut w = k_words;
+        while w > 1 && sl[w - 1] == 0 {
+            w -= 1;
+        }
+        prod_active_w[i] = w;
     }
 
-    let mut carry = vec![0u64; k_words];
+    let mut carry = [0u64; 18];
     if !c.carry_limbs.is_null() {
         for w in 0..k_words {
             carry[w] = unsafe { *c.carry_limbs.add(w) };
         }
     }
 
-    let mut v = [0f64; 18];
-    let mut coeff_val = vec![0u64; k_words];
-    let mut next_carry = vec![0u64; k_words];
+    let mut coeff_val = [0u64; 18];
+    let signed = c.signed != 0;
+    let top_half = f64_to_u64_52(primes[k_primes - 1]) >> 1;
+    let p_tot = &prefix_prods[(k_primes * k_words)..((k_primes + 1) * k_words)];
+    let full_words = b >> 6;
+    let rem_bits = b & 63;
+    let rem_mask = if rem_bits == 0 { 0u64 } else { (1u64 << rem_bits) - 1 };
 
-    let mut bit_pos = 0usize;
-    for idx in 0..count {
-        v[0] = unsafe { *res_ptrs[0].add(idx) };
+    let mut bit_buf: u128 = 0;
+    let mut bit_cnt: usize = 0;
+    let mut limb_idx: usize = 0;
+
+    const CHUNK: usize = 32;
+    let mut v_f64 = [[0.0f64; CHUNK]; 18];
+    let mut v_u64 = [[0u64; CHUNK]; 18];
+
+    let mut base = 0usize;
+    while base < count {
+        let len = (count - base).min(CHUNK);
+        let r0 = unsafe { std::slice::from_raw_parts(res_ptrs[0].add(base), len) };
+        for k in 0..len {
+            let x = r0[k];
+            v_f64[0][k] = x;
+            v_u64[0][k] = f64_to_u64_52(x);
+        }
         for i in 1..k_primes {
             let pi = primes[i];
-            let inv_pi = inv_primes[i];
-            let mut acc = v[i - 1];
-            if acc >= pi {
-                acc -= pi;
+            let ip = inv_primes[i];
+            let gi = garner_inv[i];
+            let gip = garner_inv_p[i];
+            let ri = unsafe { std::slice::from_raw_parts(res_ptrs[i].add(base), len) };
+            let mut acc = [0.0f64; CHUNK];
+            for k in 0..len {
+                let x = v_f64[i - 1][k];
+                acc[k] = if x >= pi { x - pi } else { x };
             }
             for j in (0..(i - 1)).rev() {
-                let pj = primes[j];
-                let pj_mod = if pj >= pi { pj - pi } else { pj };
-                let vj_mod = if v[j] >= pi { v[j] - pi } else { v[j] };
-                acc = fma_mul_mod(acc, pj_mod, pi, inv_pi);
-                acc = fma_add_mod(acc, vj_mod, pi);
+                let pm = p_mod[i][j];
+                let pmp = p_mod_p[i][j];
+                let pv = &v_f64[j];
+                if primes[j] < pi {
+                    for k in 0..len {
+                        acc[k] = fma_mul_shoup(acc[k], pm, pmp, pi) + pv[k];
+                    }
+                } else {
+                    for k in 0..len {
+                        let vj = pv[k];
+                        let vj_m = if vj >= pi { vj - pi } else { vj };
+                        acc[k] = fma_mul_shoup(acc[k], pm, pmp, pi) + vj_m;
+                    }
+                }
             }
-            let ri = unsafe { *res_ptrs[i].add(idx) };
-            let diff = fma_sub_mod(ri, acc, pi);
-            v[i] = fma_mul_mod(diff, garner_inv[i], pi, inv_pi);
-        }
-
-        coeff_val.fill(0);
-        coeff_val[0] = v[0] as u64;
-        for i in 1..k_primes {
-            let prod_slice = &prefix_prods[(i * k_words)..((i + 1) * k_words)];
-            big_add_mul_u64(&mut coeff_val, prod_slice, v[i] as u64);
-        }
-
-        if c.signed != 0 {
-            let top_p = primes[k_primes - 1] as u64;
-            if (v[k_primes - 1] as u64) > (top_p >> 1) {
-                let p_tot = &prefix_prods[(k_primes * k_words)..((k_primes + 1) * k_words)];
-                big_sub_assign(&mut coeff_val, p_tot);
+            for k in 0..len {
+                let diff = fma_reduce_signed(ri[k] - acc[k], pi, ip);
+                let vi = fma_fix_neg(fma_mul_shoup(diff, gi, gip, pi), pi);
+                v_f64[i][k] = vi;
+                v_u64[i][k] = f64_to_u64_52(vi);
             }
         }
+        for k in 0..len {
+            coeff_val[0] = v_u64[0][k];
+            for w in 1..k_words {
+                coeff_val[w] = 0;
+            }
+            for i in 1..k_primes {
+                let mul = v_u64[i][k] as u128;
+                let prod_slice = &prefix_prods[(i * k_words)..((i + 1) * k_words)];
+                let aw = prod_active_w[i];
+                let mut cy = 0u128;
+                for w in 0..aw {
+                    let p = (prod_slice[w] as u128) * mul + (coeff_val[w] as u128) + cy;
+                    coeff_val[w] = p as u64;
+                    cy = p >> 64;
+                }
+                let mut w = aw;
+                while cy != 0 && w < k_words {
+                    let s = (coeff_val[w] as u128) + cy;
+                    coeff_val[w] = s as u64;
+                    cy = s >> 64;
+                    w += 1;
+                }
+            }
+            if signed && v_u64[k_primes - 1][k] > top_half {
+                big_sub_assign(&mut coeff_val[..k_words], p_tot);
+            }
+            big_add_signed(&mut coeff_val[..k_words], &carry[..k_words]);
 
-        big_add_signed(&mut coeff_val, &carry);
+            for w in 0..full_words {
+                let word = coeff_val[w];
+                if bit_cnt == 0 {
+                    if limb_idx < out_len {
+                        unsafe { *out_limbs.add(limb_idx) = word };
+                    }
+                    limb_idx += 1;
+                } else {
+                    let combined = bit_buf | ((word as u128) << bit_cnt);
+                    if limb_idx < out_len {
+                        unsafe { *out_limbs.add(limb_idx) = combined as u64 };
+                    }
+                    limb_idx += 1;
+                    bit_buf = (word as u128) >> (64 - bit_cnt);
+                }
+            }
+            if rem_bits > 0 {
+                let part = coeff_val[full_words] & rem_mask;
+                bit_buf |= (part as u128) << bit_cnt;
+                bit_cnt += rem_bits;
+                if bit_cnt >= 64 {
+                    if limb_idx < out_len {
+                        unsafe { *out_limbs.add(limb_idx) = bit_buf as u64 };
+                    }
+                    limb_idx += 1;
+                    bit_buf >>= 64;
+                    bit_cnt -= 64;
+                }
+            }
+            big_ashr(&coeff_val[..k_words], &mut carry[..k_words], b);
+        }
+        base += len;
+    }
 
-        // Extract low `b` bits of `coeff_val` and write to `out_limbs` at `bit_pos`.
-        write_bits_from_words(out_limbs, out_len, bit_pos, b, &coeff_val);
-        bit_pos += b;
-
-        big_ashr(&coeff_val, &mut next_carry, b);
-        carry.copy_from_slice(&next_carry);
+    let bit_pos = count * b;
+    if bit_cnt > 0 && limb_idx < out_len {
+        unsafe { *out_limbs.add(limb_idx) = bit_buf as u64 };
+        limb_idx += 1;
+    }
+    if limb_idx < out_len {
+        unsafe { std::ptr::write_bytes(out_limbs.add(limb_idx), 0, out_len - limb_idx) };
     }
 
     if !c.carry_limbs.is_null() {
@@ -1677,15 +4347,13 @@ unsafe fn ref_ntt_crt_one(
             unsafe { *c.carry_limbs.add(w) = carry[w] };
         }
     } else if c.wrap_cyclic != 0 {
-        // Fold remaining carry out of L = count * b back into bit 0 (mod 2^L - 1).
-        fold_cyclic_carry(out_limbs, out_len, bit_pos, &carry);
+        fold_cyclic_carry(out_limbs, out_len, bit_pos, &carry[..k_words]);
     } else {
-        // Flush remaining positive carry into remaining output limbs above bit_pos.
-        let rem_bits = out_len.saturating_sub(bit_pos >> 6) * 64 + 64;
-        let max_flush = rem_bits.min(k_words * 64);
+        let rem_out_bits = out_len.saturating_sub(bit_pos >> 6) * 64 + 64;
+        let max_flush = rem_out_bits.min(k_words * 64);
         if max_flush > 0 && bit_pos < out_len * 64 {
             let width = (out_len * 64 - bit_pos).min(max_flush);
-            write_bits_from_words(out_limbs, out_len, bit_pos, width, &carry);
+            write_bits_from_words(out_limbs, out_len, bit_pos, width, &carry[..k_words]);
         }
     }
 
@@ -1834,43 +4502,60 @@ pub(crate) fn fold_cyclic_carry(out_limbs: *mut u64, out_len: usize, total_bits:
 // Family 4: Reference Movement Kernels (2), Strided & 50-Bit Packed Gather/Scatter
 // ============================================================================
 
-#[inline]
+#[inline(always)]
 pub fn pack_8_residues_50bit(src: &[f64; 8], dst: &mut [u8; 50]) {
-    dst.fill(0);
-    for (j, &val) in src.iter().enumerate() {
-        let u = val as u64;
-        debug_assert!(u < (1u64 << 50));
-        let bit_pos = j * 50;
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let shifted = (u as u128) << bit_off;
-        let bytes = shifted.to_le_bytes();
-        let n_copy = (50 - byte_idx).min(8);
-        for k in 0..n_copy {
-            dst[byte_idx + k] |= bytes[k];
-        }
-    }
+    let r0 = f64_to_u64_52(src[0]);
+    let r1 = f64_to_u64_52(src[1]);
+    let r2 = f64_to_u64_52(src[2]);
+    let r3 = f64_to_u64_52(src[3]);
+    let r4 = f64_to_u64_52(src[4]);
+    let r5 = f64_to_u64_52(src[5]);
+    let r6 = f64_to_u64_52(src[6]);
+    let r7 = f64_to_u64_52(src[7]);
+    debug_assert!(
+        r0 < (1u64 << 50)
+            && r1 < (1u64 << 50)
+            && r2 < (1u64 << 50)
+            && r3 < (1u64 << 50)
+            && r4 < (1u64 << 50)
+            && r5 < (1u64 << 50)
+            && r6 < (1u64 << 50)
+            && r7 < (1u64 << 50)
+    );
+    let w0 = r0 | (r1 << 50);
+    let w1 = (r1 >> 14) | (r2 << 36);
+    let w2 = (r2 >> 28) | (r3 << 22);
+    let w3 = (r3 >> 42) | (r4 << 8) | (r5 << 58);
+    let w4 = (r5 >> 6) | (r6 << 44);
+    let w5 = (r6 >> 20) | (r7 << 30);
+    let w6 = (r7 >> 34) as u16;
+    dst[0..8].copy_from_slice(&w0.to_le_bytes());
+    dst[8..16].copy_from_slice(&w1.to_le_bytes());
+    dst[16..24].copy_from_slice(&w2.to_le_bytes());
+    dst[24..32].copy_from_slice(&w3.to_le_bytes());
+    dst[32..40].copy_from_slice(&w4.to_le_bytes());
+    dst[40..48].copy_from_slice(&w5.to_le_bytes());
+    dst[48..50].copy_from_slice(&w6.to_le_bytes());
 }
 
-#[inline]
+#[inline(always)]
 pub fn unpack_8_residues_50bit(src: &[u8; 50], dst: &mut [f64; 8]) {
-    let mask = (1u64 << 50) - 1;
-    for j in 0..8 {
-        let bit_pos = j * 50;
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let mut buf = [0u8; 8];
-        let n_copy = (50 - byte_idx).min(8);
-        buf[..n_copy].copy_from_slice(&src[byte_idx..(byte_idx + n_copy)]);
-        let raw = u64::from_le_bytes(buf);
-        let hi_byte = if byte_idx + 8 < 50 { src[byte_idx + 8] as u64 } else { 0 };
-        let val = if bit_off == 0 {
-            raw & mask
-        } else {
-            ((raw >> bit_off) | (hi_byte << (64 - bit_off))) & mask
-        };
-        dst[j] = val as f64;
-    }
+    const M: u64 = (1u64 << 50) - 1;
+    let w0 = u64::from_le_bytes(src[0..8].try_into().unwrap());
+    let w1 = u64::from_le_bytes(src[8..16].try_into().unwrap());
+    let w2 = u64::from_le_bytes(src[16..24].try_into().unwrap());
+    let w3 = u64::from_le_bytes(src[24..32].try_into().unwrap());
+    let w4 = u64::from_le_bytes(src[32..40].try_into().unwrap());
+    let w5 = u64::from_le_bytes(src[40..48].try_into().unwrap());
+    let w6 = u16::from_le_bytes(src[48..50].try_into().unwrap()) as u64;
+    dst[0] = u64_52_to_f64(w0 & M);
+    dst[1] = u64_52_to_f64(((w0 >> 50) | (w1 << 14)) & M);
+    dst[2] = u64_52_to_f64(((w1 >> 36) | (w2 << 28)) & M);
+    dst[3] = u64_52_to_f64(((w2 >> 22) | (w3 << 42)) & M);
+    dst[4] = u64_52_to_f64((w3 >> 8) & M);
+    dst[5] = u64_52_to_f64(((w3 >> 58) | (w4 << 6)) & M);
+    dst[6] = u64_52_to_f64(((w4 >> 44) | (w5 << 20)) & M);
+    dst[7] = u64_52_to_f64(((w5 >> 30) | (w6 << 34)) & M);
 }
 
 pub unsafe extern "C" fn ref_gather(tile_dst: *mut f64, outer_src: *const u8, cfg: *const MoveCfg) {
@@ -1888,15 +4573,15 @@ pub unsafe extern "C" fn ref_gather(tile_dst: *mut f64, outer_src: *const u8, cf
     } else {
         debug_assert!(cols % 8 == 0);
         let blocks = cols / 8;
-        let mut tmp = [0f64; 8];
         for r in 0..rows {
             let row_ptr = unsafe { outer_src.add(r * stride) };
             let dst_row = unsafe { tile_dst.add(r * cols) };
             for b in 0..blocks {
                 let blk_bytes: &[u8; 50] =
                     unsafe { &*(row_ptr.add(b * 50) as *const [u8; 50]) };
-                unpack_8_residues_50bit(blk_bytes, &mut tmp);
-                unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst_row.add(b * 8), 8) };
+                let dst_blk: &mut [f64; 8] =
+                    unsafe { &mut *(dst_row.add(b * 8) as *mut [f64; 8]) };
+                unpack_8_residues_50bit(blk_bytes, dst_blk);
             }
         }
     }
@@ -1923,15 +4608,15 @@ pub unsafe extern "C" fn ref_scatter(outer_dst: *mut u8, tile_src: *const f64, c
     } else {
         debug_assert!(cols % 8 == 0);
         let blocks = cols / 8;
-        let mut packed_blk = [0u8; 50];
         for r in 0..rows {
             let src_row = unsafe { tile_src.add(r * cols) };
             let row_ptr = unsafe { outer_dst.add(r * stride) };
             for b in 0..blocks {
                 let src_blk: &[f64; 8] =
                     unsafe { &*(src_row.add(b * 8) as *const [f64; 8]) };
-                pack_8_residues_50bit(src_blk, &mut packed_blk);
-                unsafe { std::ptr::copy_nonoverlapping(packed_blk.as_ptr(), row_ptr.add(b * 50), 50) };
+                let dst_blk: &mut [u8; 50] =
+                    unsafe { &mut *(row_ptr.add(b * 50) as *mut [u8; 50]) };
+                pack_8_residues_50bit(src_blk, dst_blk);
             }
         }
     }
@@ -1943,6 +4628,21 @@ pub unsafe extern "C" fn ref_scatter(outer_dst: *mut u8, tile_src: *const f64, c
 
 pub const POW10_19_MOD_W0: u64 = (10_000_000_000_000_000_000u128 % (MOD_W0 as u128)) as u64;
 
+const DEC_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline(always)]
+unsafe fn write_pair(dst: *mut u8, off: usize, v: usize) {
+    unsafe {
+        *dst.add(off) = DEC_PAIRS[2 * v];
+        *dst.add(off + 1) = DEC_PAIRS[2 * v + 1];
+    }
+}
+
 pub unsafe extern "C" fn ref_to_digits(
     out_buf: *mut u8,
     words_19dig: *const u64,
@@ -1951,24 +4651,51 @@ pub unsafe extern "C" fn ref_to_digits(
 ) -> u64 {
     let n = n_words as usize;
     let mut w0 = 0u64;
-    for i in 0..n {
-        let val = unsafe { *words_19dig.add(i) };
-        debug_assert!(val < 10_000_000_000_000_000_000);
-        let v_mod = mod61_reduce(val as u128);
-        w0 = mod61_add(mod61_mul(w0, POW10_19_MOD_W0), v_mod);
+    if format_text != 0 {
+        for i in 0..n {
+            let val = unsafe { *words_19dig.add(i) };
+            debug_assert!(val < 10_000_000_000_000_000_000);
+            let v_mod = mod61_reduce(val as u128);
+            w0 = mod61_add(mod61_mul(w0, POW10_19_MOD_W0), v_mod);
 
-        if format_text != 0 {
-            let mut rem = val;
             let dst = unsafe { out_buf.add(i * 19) };
-            for pos in (0..19).rev() {
-                let dig = (rem % 10) as u8;
-                rem /= 10;
-                unsafe { *dst.add(pos) = b'0' + dig };
+            let hi = (val / 10_000_000_000) as u32; // 9 digits
+            let lo = val % 10_000_000_000; // 10 digits
+            let mid = (lo / 100_000) as u32; // 5 digits
+            let bot = (lo % 100_000) as u32; // 5 digits
+
+            let d0 = (hi / 100_000_000) as u8;
+            let hi8 = hi % 100_000_000;
+            let hi_a = hi8 / 10_000;
+            let hi_b = hi8 % 10_000;
+            unsafe {
+                *dst = b'0' + d0;
+                write_pair(dst, 1, (hi_a / 100) as usize);
+                write_pair(dst, 3, (hi_a % 100) as usize);
+                write_pair(dst, 5, (hi_b / 100) as usize);
+                write_pair(dst, 7, (hi_b % 100) as usize);
+
+                let m0 = (mid / 10_000) as u8;
+                let m4 = mid % 10_000;
+                *dst.add(9) = b'0' + m0;
+                write_pair(dst, 10, (m4 / 100) as usize);
+                write_pair(dst, 12, (m4 % 100) as usize);
+
+                let b0 = (bot / 10_000) as u8;
+                let b4 = bot % 10_000;
+                *dst.add(14) = b'0' + b0;
+                write_pair(dst, 15, (b4 / 100) as usize);
+                write_pair(dst, 17, (b4 % 100) as usize);
             }
-        } else {
+        }
+    } else {
+        for i in 0..n {
+            let val = unsafe { *words_19dig.add(i) };
+            debug_assert!(val < 10_000_000_000_000_000_000);
+            let v_mod = mod61_reduce(val as u128);
+            w0 = mod61_add(mod61_mul(w0, POW10_19_MOD_W0), v_mod);
             let bytes = val.to_le_bytes();
-            let dst = unsafe { out_buf.add(i * 8) };
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.add(i * 8), 8) };
         }
     }
     w0
@@ -1981,13 +4708,46 @@ pub unsafe extern "C" fn ref_check_n(
     all_three: u64,
 ) -> u64 {
     let len = n as usize;
+    let sl = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(limbs, len) }
+    };
+
+    // Accumulate 20 limbs at a time in 4 parallel `u128` chains (`2^(20*64) = 2^1280 == 2^60`
+    // mod `2^61 - 1`, total `< 2^124 << 2^128`), breaking the serial carry latency across 20 limbs.
     let mut w0 = 0u64;
-    for j in (0..len).rev() {
-        let limb = unsafe { *limbs.add(j) };
-        let l_mod = mod61_reduce(limb as u128);
-        // Multiply w0 by 2^64 == 8 (mod 2^61 - 1) via shifts and additions.
-        let shifted = mod61_reduce((w0 as u128) << 3);
-        w0 = mod61_add(shifted, l_mod);
+    let rem20 = len % 20;
+    for ch in sl[rem20..].chunks_exact(20).rev() {
+        let s0 = ((ch[16] as u128) << 48)
+            + ((ch[12] as u128) << 36)
+            + ((ch[8] as u128) << 24)
+            + ((ch[4] as u128) << 12)
+            + (ch[0] as u128);
+        let s1 = ((ch[17] as u128) << 48)
+            + ((ch[13] as u128) << 36)
+            + ((ch[9] as u128) << 24)
+            + ((ch[5] as u128) << 12)
+            + (ch[1] as u128);
+        let s2 = ((ch[18] as u128) << 48)
+            + ((ch[14] as u128) << 36)
+            + ((ch[10] as u128) << 24)
+            + ((ch[6] as u128) << 12)
+            + (ch[2] as u128);
+        let s3 = ((ch[19] as u128) << 48)
+            + ((ch[15] as u128) << 36)
+            + ((ch[11] as u128) << 24)
+            + ((ch[7] as u128) << 12)
+            + (ch[3] as u128);
+        let block = s0 + (s1 << 3) + (s2 << 6) + (s3 << 9);
+        w0 = mod61_reduce(((w0 as u128) << 60) + block);
+    }
+    if rem20 > 0 {
+        let mut acc = w0 as u128;
+        for &limb in sl[..rem20].iter().rev() {
+            acc = (acc << 3) + (limb as u128);
+        }
+        w0 = mod61_reduce(acc);
     }
 
     if all_three == 0 {
@@ -1997,32 +4757,55 @@ pub unsafe extern "C" fn ref_check_n(
         return w0;
     }
 
-    let p1 = PRIME_LOC1 as f64;
-    let inv_p1 = 1.0 / p1;
-    let two32_1 = ((1u64 << 32) % PRIME_LOC1) as f64;
-    let two64_1 = ((1u128 << 64) % (PRIME_LOC1 as u128)) as f64;
+    #[inline(never)]
+    fn check_loc_prime(sl: &[u64], prime: u64) -> u64 {
+        let p = prime as f64;
+        let inv_p = 1.0 / p;
+        let two32 = ((1u64 << 32) % prime) as f64;
+        let two64 = ((1u128 << 64) % (prime as u128)) as f64;
+        let two768 = mod_pow_u64(two64 as u64, 12, prime) as f64;
+        let two768_p = two768 * inv_p;
 
-    let p2 = PRIME_LOC2 as f64;
-    let inv_p2 = 1.0 / p2;
-    let two32_2 = ((1u64 << 32) % PRIME_LOC2) as f64;
-    let two64_2 = ((1u128 << 64) % (PRIME_LOC2 as u128)) as f64;
-
-    let mut acc1 = 0.0f64;
-    let mut acc2 = 0.0f64;
-    for j in (0..len).rev() {
-        let limb = unsafe { *limbs.add(j) };
-        let lo = (limb as u32) as f64;
-        let hi = (limb >> 32) as f64;
-
-        let v1 = fma_add_mod(lo, fma_mul_mod(hi, two32_1, p1, inv_p1), p1);
-        acc1 = fma_add_mod(fma_mul_mod(acc1, two64_1, p1, inv_p1), v1, p1);
-
-        let v2 = fma_add_mod(lo, fma_mul_mod(hi, two32_2, p2, inv_p2), p2);
-        acc2 = fma_add_mod(fma_mul_mod(acc2, two64_2, p2, inv_p2), v2, p2);
+        // Accumulate 12 independent parallel lanes (3x 4-wide / 6x 2-wide vectors) for low-32
+        // and high-32 limb halves separately so FMA latency is completely hidden with zero spills.
+        let mut alo = [0.0f64; 12];
+        let mut ahi = [0.0f64; 12];
+        let rem12 = sl.len() % 12;
+        for ch in sl[rem12..].chunks_exact(12).rev() {
+            let mut lo = [0.0f64; 12];
+            let mut hi = [0.0f64; 12];
+            for k in 0..12 {
+                let limb = ch[11 - k];
+                lo[k] = u64_52_to_f64(limb & 0xFFFF_FFFF);
+                hi[k] = u64_52_to_f64(limb >> 32);
+            }
+            for k in 0..12 {
+                alo[k] = fma_mul_shoup(alo[k], two768, two768_p, p) + lo[k];
+                ahi[k] = fma_mul_shoup(ahi[k], two768, two768_p, p) + hi[k];
+            }
+        }
+        let mut acc = 0.0f64;
+        for k in 0..12 {
+            let clo = fma_canon(alo[k], p, inv_p);
+            let chi = fma_canon(ahi[k], p, inv_p);
+            let lane = fma_add_mod(clo, fma_mul_mod(chi, two32, p, inv_p), p);
+            acc = if k == 0 {
+                lane
+            } else {
+                fma_add_mod(fma_mul_mod(acc, two64, p, inv_p), lane, p)
+            };
+        }
+        for &limb in sl[..rem12].iter().rev() {
+            let lo = u64_52_to_f64(limb & 0xFFFF_FFFF);
+            let hi = u64_52_to_f64(limb >> 32);
+            let v = fma_add_mod(lo, fma_mul_mod(hi, two32, p, inv_p), p);
+            acc = fma_add_mod(fma_mul_mod(acc, two64, p, inv_p), v, p);
+        }
+        f64_to_u64_52(acc)
     }
 
-    let w1 = acc1 as u64;
-    let w2 = acc2 as u64;
+    let w1 = check_loc_prime(sl, PRIME_LOC1);
+    let w2 = check_loc_prime(sl, PRIME_LOC2);
     if !out_words.is_null() {
         unsafe { *out_words = [w0, w1, w2] };
     }

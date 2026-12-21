@@ -479,11 +479,20 @@ fn gate4_workspace_cargo_profiles_enforce_section_12_build_settings() {
         );
     }
 
-    // Section 7 & 12: zero external crates across all workspace manifests, and plain-arch Rust build.
-    assert!(
-        !ws_root.join(".cargo").join("config.toml").exists(),
-        "Rust crates must build for the plain architecture without .cargo/config.toml target-cpu overrides"
-    );
+    // Section 7 & 12: zero external crates across all workspace manifests, and modern SIMD baseline
+    // in `.cargo/config.toml` (`x86-64-v3` on x86-64, stable LSE/FCMA/FRINTTS/RCPC on 64-bit ARM).
+    let cargo_cfg_path = ws_root.join(".cargo").join("config.toml");
+    let cargo_cfg = std::fs::read_to_string(&cargo_cfg_path)
+        .expect("read .cargo/config.toml for Section 12 target baseline");
+    for required in [
+        "target-cpu=x86-64-v3",
+        "target-feature=+lse,+fcma,+frintts,+rcpc",
+    ] {
+        assert!(
+            cargo_cfg.contains(required),
+            ".cargo/config.toml missing required Section 12 baseline `{required}`"
+        );
+    }
     for member in ["engine", "kernels", "platform", "cli"] {
         let m_toml = std::fs::read_to_string(ws_root.join(member).join("Cargo.toml"))
             .expect("read member Cargo.toml");

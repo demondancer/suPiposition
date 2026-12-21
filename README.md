@@ -10,7 +10,7 @@ suPiposition computes π with the Chudnovsky series [1] and reduced binary split
 
 ## Usage
 
-Requires **Rust 1.100.1+** on **Windows 11** or **Linux** (no other dependencies). Best on an **x86-64-v4 + ADX** processor; runs portably on any other CPU via reference kernels.
+Requires **Rust 1.100.1+** on **Windows 11** or **Linux** (no other dependencies). Best on an **x86-64-v4 + ADX** processor; runs portably via vectorized Rust reference kernels on **x86-64-v3+** and modern **ARM64** CPUs.
 
 ```sh
 # Build
