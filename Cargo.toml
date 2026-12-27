@@ -5,13 +5,14 @@ members = ["engine", "kernels", "platform", "cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+trim-paths = "object"
 
 [profile.test]
 opt-level = 1

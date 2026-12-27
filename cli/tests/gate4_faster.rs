@@ -468,6 +468,7 @@ fn gate4_workspace_cargo_profiles_enforce_section_12_build_settings() {
         "lto = \"fat\"",
         "codegen-units = 1",
         "panic = \"abort\"",
+        "trim-paths = \"object\"",
         "[profile.test]",
         "[profile.dev]",
         "overflow-checks = true",
