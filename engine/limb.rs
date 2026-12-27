@@ -429,15 +429,11 @@ impl BigNum {
             if tz == 0 {
                 self.limbs.copy_within(zero_limbs..len, 0);
             } else {
-                for i in 0..rem_len {
-                    let lo = self.limbs[zero_limbs + i] >> tz;
-                    let hi = if zero_limbs + i + 1 < len {
-                        self.limbs[zero_limbs + i + 1] << (64 - tz)
-                    } else {
-                        0
-                    };
-                    self.limbs[i] = lo | hi;
+                for i in 0..rem_len - 1 {
+                    self.limbs[i] =
+                        self.limbs[zero_limbs + i + 1].funnel_shr(self.limbs[zero_limbs + i], tz);
                 }
+                self.limbs[rem_len - 1] = self.limbs[len - 1] >> tz;
             }
             self.limbs.truncate(rem_len);
             trim_limbs(&mut self.limbs);
@@ -498,12 +494,12 @@ pub fn shl_limbs(limbs: &[u64], shift_bits: u64) -> LimbVec {
         if bit_shift == 0 {
             std::ptr::copy_nonoverlapping(limbs.as_ptr(), out_ptr.add(word_shift), limbs.len());
         } else {
-            let mut carry = 0u64;
-            for (i, &w) in limbs.iter().enumerate() {
-                out_ptr.add(word_shift + i).write((w << bit_shift) | carry);
-                carry = w >> (64 - bit_shift);
+            let dst = std::slice::from_raw_parts_mut(out_ptr.add(word_shift), limbs.len() + 1);
+            dst[0] = limbs[0] << bit_shift;
+            for i in 1..limbs.len() {
+                dst[i] = limbs[i].funnel_shl(limbs[i - 1], bit_shift);
             }
-            out_ptr.add(word_shift + limbs.len()).write(carry);
+            dst[limbs.len()] = limbs[limbs.len() - 1] >> (64 - bit_shift);
         }
         out.set_len(out_len);
     }
@@ -557,17 +553,20 @@ pub fn shl_limbs_par(
         sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
             let start = ci * chunk;
             let end = (start + chunk).min(n);
-            let mut prev = if start == 0 {
-                0u64
-            } else {
-                limbs[start - 1] >> (64 - bit_shift)
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (out_ptr as *mut u64).add(word_shift + start),
+                    end - start,
+                )
             };
-            for i in start..end {
-                let w = limbs[i];
-                let val = (w << bit_shift) | prev;
-                prev = w >> (64 - bit_shift);
-                unsafe {
-                    (out_ptr as *mut u64).add(word_shift + i).write(val);
+            if start == 0 {
+                dst[0] = limbs[0] << bit_shift;
+                for i in 1..end {
+                    dst[i] = limbs[i].funnel_shl(limbs[i - 1], bit_shift);
+                }
+            } else {
+                for i in start..end {
+                    dst[i - start] = limbs[i].funnel_shl(limbs[i - 1], bit_shift);
                 }
             }
         });
@@ -597,15 +596,12 @@ pub fn shr_limbs(limbs: &[u64], shift_bits: u64) -> LimbVec {
         if bit_shift == 0 {
             std::ptr::copy_nonoverlapping(limbs.as_ptr().add(word_shift), out_ptr, rem_len);
         } else {
-            for i in 0..rem_len {
-                let lo = limbs[word_shift + i] >> bit_shift;
-                let hi = if word_shift + i + 1 < limbs.len() {
-                    limbs[word_shift + i + 1] << (64 - bit_shift)
-                } else {
-                    0
-                };
-                out_ptr.add(i).write(lo | hi);
+            let src = &limbs[word_shift..];
+            let dst = std::slice::from_raw_parts_mut(out_ptr, rem_len);
+            for i in 0..rem_len - 1 {
+                dst[i] = src[i + 1].funnel_shr(src[i], bit_shift);
             }
+            dst[rem_len - 1] = src[rem_len - 1] >> bit_shift;
         }
         out.set_len(rem_len);
     }
@@ -648,16 +644,16 @@ pub fn shr_limbs_par(
         sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
             let start = ci * chunk;
             let end = (start + chunk).min(rem_len);
-            for i in start..end {
-                let lo = limbs[word_shift + i] >> bit_shift;
-                let hi = if word_shift + i + 1 < limbs.len() {
-                    limbs[word_shift + i + 1] << (64 - bit_shift)
-                } else {
-                    0
-                };
-                unsafe {
-                    (out_ptr as *mut u64).add(i).write(lo | hi);
-                }
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((out_ptr as *mut u64).add(start), end - start)
+            };
+            let pair_end = end.min(rem_len - 1);
+            for i in start..pair_end {
+                dst[i - start] =
+                    limbs[word_shift + i + 1].funnel_shr(limbs[word_shift + i], bit_shift);
+            }
+            if end == rem_len {
+                dst[rem_len - 1 - start] = limbs[word_shift + rem_len - 1] >> bit_shift;
             }
         });
     }
@@ -1259,13 +1255,9 @@ impl<'a> Shifted<'a> {
         }
         let j = i - self.word_shift;
         let n = self.limbs.len();
-        let lo = if j < n { self.limbs[j] << self.bit_shift } else { 0 };
-        let hi = if self.bit_shift != 0 && j >= 1 && j <= n {
-            self.limbs[j - 1] >> (64 - self.bit_shift)
-        } else {
-            0
-        };
-        lo | hi
+        let hi = if j < n { self.limbs[j] } else { 0 };
+        let lo = if j >= 1 && j <= n { self.limbs[j - 1] } else { 0 };
+        hi.funnel_shl(lo, self.bit_shift)
     }
 
     /// Limbs `[start, start + len)` of the shifted number: a pointer straight into `limbs` when
@@ -1293,21 +1285,23 @@ impl<'a> Shifted<'a> {
                     d += cnt;
                 }
             } else {
-                let mut prev = if j >= 1 && j <= n {
-                    self.limbs[j - 1] >> (64 - up)
-                } else {
-                    0
-                };
-                while d < len && j < n {
-                    let w = self.limbs[j];
-                    dst[d] = (w << up) | prev;
-                    prev = w >> (64 - up);
-                    d += 1;
-                    j += 1;
+                let cnt = n.saturating_sub(j).min(len - d);
+                if cnt > 0 {
+                    let mut k = 0usize;
+                    if j == 0 {
+                        dst[d] = self.limbs[0] << up;
+                        k = 1;
+                    }
+                    while k < cnt {
+                        dst[d + k] = self.limbs[j + k].funnel_shl(self.limbs[j + k - 1], up);
+                        k += 1;
+                    }
+                    d += cnt;
+                    j += cnt;
                 }
-                if d < len && j == n {
+                if d < len && j == n && n > 0 {
                     // The limb just above the data holds the bits shifted out of its top limb.
-                    dst[d] = prev;
+                    dst[d] = self.limbs[n - 1] >> (64 - up);
                     d += 1;
                 }
             }

@@ -15719,7 +15719,7 @@ fn sweep1_rows_to_planes(
                         shifted[..len].copy_from_slice(own);
                     } else {
                         for ((to, low), high) in shifted[..len].iter_mut().zip(&own[..len]).zip(&own[1..]) {
-                            *to = (high << bit_sh) | (low >> (64 - bit_sh));
+                            *to = high.funnel_shl(*low, bit_sh);
                         }
                     }
                 }

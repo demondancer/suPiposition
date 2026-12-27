@@ -4908,17 +4908,7 @@ impl<'a> ParkedBigNum<'a> {
                         0
                     }
                 };
-                if bit_sh_a == 0 {
-                    get_raw(si)
-                } else {
-                    let lo = get_raw(si) << bit_sh_a;
-                    let hi = if si > 0 {
-                        get_raw(si - 1) >> (64 - bit_sh_a)
-                    } else {
-                        0
-                    };
-                    lo | hi
-                }
+                get_raw(si).funnel_shl(if si > 0 { get_raw(si - 1) } else { 0 }, bit_sh_a)
             };
             let base_idx = est_n_a - 3;
             let mut a3 = [get_aq_at(base_idx), get_aq_at(base_idx + 1), get_aq_at(base_idx + 2)];
@@ -4935,17 +4925,17 @@ impl<'a> ParkedBigNum<'a> {
                     let j = base_idx + k;
                     if j >= word_sh_b {
                         let si = j - word_sh_b;
-                        let lo = if si >= t_lo && si < t_hi {
-                            t_tmp[si - t_lo] << bit_sh_b
+                        let hi_w = if si >= t_lo && si < t_hi {
+                            t_tmp[si - t_lo]
                         } else {
                             0
                         };
-                        let hi = if bit_sh_b > 0 && si > 0 && (si - 1) >= t_lo && (si - 1) < t_hi {
-                            t_tmp[(si - 1) - t_lo] >> (64 - bit_sh_b)
+                        let lo_w = if si > 0 && (si - 1) >= t_lo && (si - 1) < t_hi {
+                            t_tmp[(si - 1) - t_lo]
                         } else {
                             0
                         };
-                        *slot = lo | hi;
+                        *slot = hi_w.funnel_shl(lo_w, bit_sh_b);
                     }
                 }
             }

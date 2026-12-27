@@ -1035,11 +1035,10 @@ unsafe fn extract_raw_fft_bits(limbs: *const u64, in_len: usize, bit_pos: usize,
         }
     }
     let li = bit_pos >> 6;
-    let bo = bit_pos & 63;
+    let bo = (bit_pos & 63) as u32;
     let lo = unsafe { *limbs.add(li) };
     let hi = if li + 1 < in_len { unsafe { *limbs.add(li + 1) } } else { 0 };
-    let pair = (lo as u128) | ((hi as u128) << 64);
-    (((pair >> bo) as u64) & mask) as i64
+    (hi.funnel_shr(lo, bo) & mask) as i64
 }
 
 #[inline(always)]
@@ -2174,12 +2173,11 @@ fn extract_bits_u64_fast(limbs: *const u64, in_len: usize, bit_pos: usize, width
     if li >= in_len {
         return 0;
     }
-    let bo = bit_pos & 63;
+    let bo = (bit_pos & 63) as u32;
     let mask = (1u64 << width) - 1;
     let lo = unsafe { *limbs.add(li) };
     let hi = if li + 1 < in_len { unsafe { *limbs.add(li + 1) } } else { 0 };
-    let pair = (lo as u128) | ((hi as u128) << 64);
-    ((pair >> bo) as u64) & mask
+    hi.funnel_shr(lo, bo) & mask
 }
 
 #[inline]
@@ -2328,10 +2326,10 @@ unsafe fn extract_planar_span_k<const NC: usize>(
         for ch in 0..NC {
             let bp = bit_pos + ch * 48;
             let li = bp >> 6;
-            let bo = bp & 63;
-            let pair = unsafe { (*limbs.add(li) as u128) | ((*limbs.add(li + 1) as u128) << 64) };
+            let bo = (bp & 63) as u32;
+            let v = unsafe { (*limbs.add(li + 1)).funnel_shr(*limbs.add(li), bo) };
             let mask = if ch + 1 == NC { m_last } else { m48 };
-            unsafe { *ptrs[ch].add(i) = u64_52_to_f64(((pair >> bo) as u64) & mask) };
+            unsafe { *ptrs[ch].add(i) = u64_52_to_f64(v & mask) };
         }
         bit_pos += b;
         i += 1;
@@ -3731,18 +3729,12 @@ fn big_ashr(acc: &[u64], out: &mut [u64], shift: usize) {
         } else {
             sign_fill
         };
-        let hi = if bit_shift == 0 {
-            0
-        } else if i + word_shift + 1 < k {
+        let hi = if i + word_shift + 1 < k {
             acc[i + word_shift + 1]
         } else {
             sign_fill
         };
-        out[i] = if bit_shift == 0 {
-            lo
-        } else {
-            (lo >> bit_shift) | (hi << (64 - bit_shift))
-        };
+        out[i] = hi.funnel_shr(lo, bit_shift as u32);
     }
 }
 
@@ -3828,11 +3820,11 @@ unsafe fn crt_emit_and_shift_fw<const W: usize, const FW: usize>(
         }
     }
     let sign_fill = ((cv[W - 1] as i64) >> 63) as u64;
+    let rbits = rem_bits as u32;
     for w in 0..W {
         let lo = if w + FW < W { cv[w + FW] } else { sign_fill };
         let hi = if w + FW + 1 < W { cv[w + FW + 1] } else { sign_fill };
-        let pair = (lo as u128) | ((hi as u128) << 64);
-        carry[w] = (pair >> rem_bits) as u64;
+        carry[w] = hi.funnel_shr(lo, rbits);
     }
 }
 
@@ -4373,11 +4365,9 @@ fn write_bits_from_words(out_limbs: *mut u64, out_len: usize, bit_pos: usize, wi
         let dst_off = dst_bit & 63;
         let chunk = (width - written).min(64 - dst_off);
         let src_word = written >> 6;
-        let src_off = written & 63;
-        let mut bits = src[src_word] >> src_off;
-        if src_off + chunk > 64 && src_word + 1 < src.len() {
-            bits |= src[src_word + 1] << (64 - src_off);
-        }
+        let src_off = (written & 63) as u32;
+        let hi = if src_word + 1 < src.len() { src[src_word + 1] } else { 0 };
+        let mut bits = hi.funnel_shr(src[src_word], src_off);
         if chunk < 64 {
             bits &= (1u64 << chunk) - 1;
         }
@@ -4986,6 +4976,7 @@ pub fn build_ntt_tables_in<A: std::alloc::Allocator + Copy>(
     (tw, inv_tw)
 }
 
+#[optimize(size)]
 fn selftest_fft_chain(cand: &KernelTable, reference: &KernelTable) -> bool {
     let mut rng = XorShift64(0x5A17_BEEF_CAFE_1234);
     for &(n_complex, coeff_bits, a_num, b_num, den) in &[
@@ -5084,6 +5075,7 @@ fn selftest_fft_chain(cand: &KernelTable, reference: &KernelTable) -> bool {
     true
 }
 
+#[optimize(size)]
 fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTable) -> bool {
     let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15 ^ (idx as u64));
     match idx {

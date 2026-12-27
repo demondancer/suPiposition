@@ -4700,23 +4700,21 @@ fn shr_truncate_and_w0_par(
     let chunk = 16_384usize;
     let num_chunks = out_frac_limbs.div_ceil(chunk);
     if max_workers <= 1 || num_chunks <= 1 {
-        for i in 0..out_frac_limbs {
-            let si = ws + i;
-            let v = if si >= src_len {
-                0
-            } else if bs == 0 {
-                src[si]
-            } else {
-                let lo = src[si] >> bs;
-                let hi = if si + 1 < src_len {
-                    src[si + 1] << (64 - bs)
-                } else {
-                    0
-                };
-                lo | hi
-            };
-            out.push(v);
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr(), out_frac_limbs) };
+        let valid_end = out_frac_limbs.min(src_len.saturating_sub(ws));
+        if bs == 0 {
+            dst[..valid_end].copy_from_slice(&src[ws..ws + valid_end]);
+        } else if valid_end > 0 {
+            let pair_end = out_frac_limbs.min(src_len.saturating_sub(ws + 1));
+            for i in 0..pair_end {
+                dst[i] = src[ws + i + 1].funnel_shr(src[ws + i], bs);
+            }
+            if pair_end < valid_end {
+                dst[pair_end] = src[ws + pair_end] >> bs;
+            }
         }
+        dst[valid_end..].fill(0);
+        unsafe { out.set_len(out_frac_limbs) };
         let w0 = unsafe {
             let mut tmp = [0u64; 3];
             (kernels.active.check_n)(out.as_ptr(), out.len() as u64, &mut tmp, 0)
@@ -4730,33 +4728,28 @@ fn shr_truncate_and_w0_par(
     sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
         let start = ci * chunk;
         let end = (start + chunk).min(out_frac_limbs);
-        let dst = unsafe { (out_ptr as *mut u64).add(start) };
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut((out_ptr as *mut u64).add(start), end - start)
+        };
+        let valid_end = end.min(src_len.saturating_sub(ws));
         if bs == 0 {
-            for i in start..end {
-                let si = ws + i;
-                let v = if si < src_len { src[si] } else { 0 };
-                unsafe { dst.add(i - start).write(v) };
+            if valid_end > start {
+                dst[..valid_end - start].copy_from_slice(&src[ws + start..ws + valid_end]);
             }
-        } else {
-            for i in start..end {
-                let si = ws + i;
-                let v = if si >= src_len {
-                    0
-                } else {
-                    let lo = src[si] >> bs;
-                    let hi = if si + 1 < src_len {
-                        src[si + 1] << (64 - bs)
-                    } else {
-                        0
-                    };
-                    lo | hi
-                };
-                unsafe { dst.add(i - start).write(v) };
+        } else if valid_end > start {
+            let pair_end = end.min(src_len.saturating_sub(ws + 1));
+            for i in start..pair_end {
+                dst[i - start] = src[ws + i + 1].funnel_shr(src[ws + i], bs);
+            }
+            if pair_end < valid_end {
+                dst[pair_end - start] = src[ws + pair_end] >> bs;
             }
         }
+        let filled = valid_end.saturating_sub(start);
+        dst[filled..].fill(0);
         let cw0 = unsafe {
             let mut tmp = [0u64; 3];
-            (kernels.active.check_n)(dst as *const u64, (end - start) as u64, &mut tmp, 0)
+            (kernels.active.check_n)(dst.as_ptr(), (end - start) as u64, &mut tmp, 0)
         };
         unsafe { *(w0_ptr as *mut u64).add(ci) = cw0 };
     });
@@ -4861,37 +4854,27 @@ fn shl_sublimb_in_place_par(
     let chunk = 16_384usize;
     let num_chunks = n.div_ceil(chunk);
     if max_workers <= 1 || num_chunks <= 1 {
-        let mut prev = 0u64;
-        for w in limbs.iter_mut() {
-            let cur = *w;
-            *w = (cur << bs) | prev;
-            prev = cur >> (64 - bs);
+        debug_assert_eq!(limbs[n - 1] >> (64 - bs), 0);
+        for i in (1..n).rev() {
+            limbs[i] = limbs[i].funnel_shl(limbs[i - 1], bs);
         }
-        debug_assert_eq!(prev, 0);
+        limbs[0] <<= bs;
         return;
     }
     let prev_words: Vec<u64> = (0..num_chunks)
-        .map(|ci| {
-            if ci == 0 {
-                0u64
-            } else {
-                limbs[ci * chunk - 1] >> (64 - bs)
-            }
-        })
+        .map(|ci| if ci == 0 { 0u64 } else { limbs[ci * chunk - 1] })
         .collect();
     let ptr = limbs.as_mut_ptr() as usize;
     sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
         let start = ci * chunk;
         let end = (start + chunk).min(n);
-        let mut prev = prev_words[ci];
-        for i in start..end {
-            unsafe {
-                let p = (ptr as *mut u64).add(i);
-                let cur = *p;
-                *p = (cur << bs) | prev;
-                prev = cur >> (64 - bs);
-            }
+        let sl = unsafe {
+            std::slice::from_raw_parts_mut((ptr as *mut u64).add(start), end - start)
+        };
+        for i in (1..sl.len()).rev() {
+            sl[i] = sl[i].funnel_shl(sl[i - 1], bs);
         }
+        sl[0] = sl[0].funnel_shl(prev_words[ci], bs);
     });
 }
 
@@ -4925,13 +4908,8 @@ fn apply_shifted_signed_delta_below(
     let plen = prod.len();
     let shr_at = |idx: usize| -> u64 {
         let p_i = ws + idx;
-        let lo = prod[p_i] >> bs;
-        let hi = if p_i + 1 < plen {
-            prod[p_i + 1] << (64 - bs)
-        } else {
-            0
-        };
-        lo | hi
+        let hi = if p_i + 1 < plen { prod[p_i + 1] } else { 0 };
+        hi.funnel_shr(prod[p_i], bs)
     };
     let mut n_d = plen.saturating_sub(ws);
     if bs != 0 {
@@ -5087,13 +5065,8 @@ fn apply_shifted_signed_delta_in_place_par<A: Allocator>(
     let plen = prod.len();
     let shr_at = |idx: usize| -> u64 {
         let p_i = ws + idx;
-        let lo = prod[p_i] >> bs;
-        let hi = if p_i + 1 < plen {
-            prod[p_i + 1] << (64 - bs)
-        } else {
-            0
-        };
-        lo | hi
+        let hi = if p_i + 1 < plen { prod[p_i + 1] } else { 0 };
+        hi.funnel_shr(prod[p_i], bs)
     };
     let mut n_d = plen - ws;
     while n_d > 0 && shr_at(n_d - 1) == 0 {
@@ -5697,17 +5670,8 @@ fn extract_u64_at_bit(limbs: &[u64], bit_pos: u64) -> u64 {
         return 0;
     }
     let b_off = (bit_pos & 63) as u32;
-    if b_off == 0 {
-        limbs[w_idx]
-    } else {
-        let lo = limbs[w_idx] >> b_off;
-        let hi = if w_idx + 1 < limbs.len() {
-            limbs[w_idx + 1] << (64 - b_off)
-        } else {
-            0
-        };
-        lo | hi
-    }
+    let hi = if w_idx + 1 < limbs.len() { limbs[w_idx + 1] } else { 0 };
+    hi.funnel_shr(limbs[w_idx], b_off)
 }
 
 /// `u = A * z` cut to the step from its wrapped product: `az_from_wrapped_unmoved` where that
@@ -6150,12 +6114,9 @@ fn extract_az_from_wrapped_by_parts<A: Allocator>(
                             };
                             if hi_above && i >= w_off {
                                 let j = i - w_off;
-                                if j < p_hi.len() {
-                                    w |= p_hi[j] << b_off;
-                                }
-                                if b_off != 0 && j >= 1 && j <= p_hi.len() {
-                                    w |= p_hi[j - 1] >> (64 - b_off);
-                                }
+                                let hi_w = if j < p_hi.len() { p_hi[j] } else { 0 };
+                                let lo_w = if j >= 1 && j <= p_hi.len() { p_hi[j - 1] } else { 0 };
+                                w |= hi_w.funnel_shl(lo_w, b_off);
                             }
                             unsafe { (out_ptr as *mut u64).add(i).write(w) };
                         }
@@ -7750,13 +7711,7 @@ fn try_build_a_norm_fused_par(
                     raw_prod[k - q_start]
                 }
             };
-            if bs0 == 0 {
-                get_raw(qi)
-            } else if qi == 0 {
-                get_raw(0) << bs0
-            } else {
-                (get_raw(qi) << bs0) | (get_raw(qi - 1) >> (64 - bs0))
-            }
+            get_raw(qi).funnel_shl(if qi > 0 { get_raw(qi - 1) } else { 0 }, bs0)
         };
         let mut br = br_seed;
         let mut diff = [0u64; 8];

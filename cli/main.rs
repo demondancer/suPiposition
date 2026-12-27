@@ -20,6 +20,7 @@ use engine::{
     CheckpointStageKind, EngineConfig, StopCondition, least_memory_for_run, plan_only, run,
 };
 
+#[optimize(size)]
 fn strip_english_suffix(s: &str) -> (&str, Option<u32>) {
     let Some(last) = s.bytes().last() else {
         return (s, None);
@@ -34,6 +35,7 @@ fn strip_english_suffix(s: &str) -> (&str, Option<u32>) {
     (&s[..s.len() - 1], Some(exp))
 }
 
+#[optimize(size)]
 fn parse_int_digits(int_part: &str, allow_commas: bool, orig: &str) -> Result<String, String> {
     if int_part.is_empty() {
         return Err(format!("Invalid number '{orig}'"));
@@ -62,6 +64,7 @@ fn parse_int_digits(int_part: &str, allow_commas: bool, orig: &str) -> Result<St
     Ok(out)
 }
 
+#[optimize(size)]
 fn parse_mantissa_parts<'a>(
     mant: &'a str,
     allow_commas: bool,
@@ -79,6 +82,7 @@ fn parse_mantissa_parts<'a>(
     }
 }
 
+#[optimize(size)]
 fn parse_count_u64(s: &str) -> Result<u64, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -129,6 +133,7 @@ fn parse_count_u64(s: &str) -> Result<u64, String> {
     u64::try_from(val).map_err(|_| format!("Overflow in '{s}'"))
 }
 
+#[optimize(size)]
 fn parse_ssd_arg(arg: &str) -> Result<(PathBuf, Option<u64>), String> {
     if let Some((p, sz)) = arg.rsplit_once('@') {
         let bytes = parse_count_u64(sz)?;
@@ -138,6 +143,7 @@ fn parse_ssd_arg(arg: &str) -> Result<(PathBuf, Option<u64>), String> {
     }
 }
 
+#[optimize(size)]
 fn parse_synthetic_profile(spec: &str) -> Result<Profile, String> {
     let parts: Vec<&str> = spec.split(',').collect();
     if parts.len() < 6 {
@@ -179,6 +185,7 @@ fn parse_synthetic_profile(spec: &str) -> Result<Profile, String> {
     }
 }
 
+#[optimize(size)]
 fn parse_rate_f64(s: &str) -> Result<f64, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -224,6 +231,7 @@ fn parse_rate_f64(s: &str) -> Result<f64, String> {
     Ok(out)
 }
 
+#[optimize(size)]
 fn parse_supplied_calibration(spec: &str) -> Result<Calibration, String> {
     let parts: Vec<&str> = spec.split(',').collect();
     if parts.len() < 2 {
@@ -276,6 +284,7 @@ fn parse_supplied_calibration(spec: &str) -> Result<Calibration, String> {
     Ok(cal)
 }
 
+#[optimize(size)]
 fn print_usage() {
     eprintln!(
         "Usage: suPiposition <digits> [options]\n\

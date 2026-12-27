@@ -461,6 +461,7 @@ struct VkDebugUtilsMessengerCreateInfoEXT {
     p_user_data: *mut c_void,
 }
 
+#[optimize(size)]
 unsafe extern "system" fn vk_debug_utils_callback(
     message_severity: VkFlags,
     message_types: VkFlags,
@@ -475,7 +476,7 @@ unsafe extern "system" fn vk_debug_utils_callback(
         if !p_callback_data.is_null() {
             let msg_ptr = unsafe { (*p_callback_data).p_message };
             if !msg_ptr.is_null() {
-                let msg = unsafe { CStr::from_ptr(msg_ptr) }.to_string_lossy();
+                let msg = unsafe { CStr::from_ptr(msg_ptr) }.display();
                 if is_validation {
                     eprintln!("[Vulkan validation error] {msg}");
                 } else {
