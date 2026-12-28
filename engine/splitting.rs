@@ -27,12 +27,12 @@ use crate::check::{
     try_correct_single_limb, whole_value_w0,
 };
 use crate::limb::{
-    BigNum, LimbVec, add_bignum_into_par, add_limbs, cmp_limbs, div_exact_hensel_seq,
+    BigNum, LimbVec, add_bignum_into_par, add_limbs_par, cmp_limbs, div_exact_hensel_seq,
     empty_limb_vec, inv_mod_u64, mul_base_dispatched, mul_bignum_u64, mul_limbs_basecase,
     mul_limbs_karatsuba_into, put_limb_buf, shl_limbs, shr_limbs_par, slice_to_limb_vec,
     sub_limbs, take_limb_buf_uninit, trim_limbs,
 };
-use crate::mul::{CachedTransform, MulCtx, MulError, MulMethod};
+use crate::mul::{CachedTransform, MulCtx, MulError, MulMethod, copy_par};
 use crate::plan::{
     Calibration, DivForm, DivLevelPlan, MergeForm, Plan, SplitFormOverride,
     choose_wrapped_ntt_spec_amortized,
@@ -4181,7 +4181,7 @@ fn bidi_compute_hi_and_stitch(
     } else {
         &[]
     };
-    let mut est = add_limbs(ctx.kernels, &num_hi, hi_part);
+    let mut est = add_limbs_par(ctx.kernels, &num_hi, hi_part, ctx.sched, par_workers.max(1));
     put_limb_buf(num_hi);
     put_limb_buf(prod_hi);
 
@@ -4218,13 +4218,14 @@ fn bidi_compute_hi_and_stitch(
         q_limbs.set_len(q_len);
     }
     let lo_copy = q_lo.len().min(l_lo);
-    q_limbs[..lo_copy].copy_from_slice(&q_lo[..lo_copy]);
+    copy_par(ctx.sched, &mut q_limbs[..lo_copy], &q_lo[..lo_copy], par_workers.max(1));
     if lo_copy < l_lo {
         q_limbs[lo_copy..l_lo].fill(0);
     }
     let hi_avail = est.len().saturating_sub(1).min(l_hi);
     if hi_avail > 0 {
-        q_limbs[l_lo..(l_lo + hi_avail)].copy_from_slice(&est[1..(1 + hi_avail)]);
+        let hi = &mut q_limbs[l_lo..(l_lo + hi_avail)];
+        copy_par(ctx.sched, hi, &est[1..(1 + hi_avail)], par_workers.max(1));
     }
     if hi_avail < l_hi {
         q_limbs[(l_lo + hi_avail)..q_len].fill(0);

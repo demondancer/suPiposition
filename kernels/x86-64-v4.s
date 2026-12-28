@@ -5,7 +5,8 @@
 //   x86-64-v4 (AVX512F, AVX512BW, AVX512CD, AVX512DQ, AVX512VL, AVX2, FMA,
 //   BMI1, BMI2, F16C, LZCNT, MOVBE), plus ADX (ADCX, ADOX) for the six limb
 //   kernels; mul_base and sqr_base also work in the 512-bit registers above
-//   their calibrated scalar crossover. Assembled by the LLVM 23.1.5 integrated assembler in Intel syntax.
+//   their calibrated scalar crossover. Assembled by the assembler of the Rust
+//   compiler in Intel syntax.
 //   Contains zero instructions outside x86-64-v4 + ADX (no VBMI, no IFMA).
 //   Serves the processors that lack an instruction set of gr.s (kernels/lib.rs).
 //

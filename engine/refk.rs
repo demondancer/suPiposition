@@ -11,6 +11,7 @@
 //!   lengths passed in its arguments; optional atomic counters record exact kernel work at the
 //!   seam.
 
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -537,13 +538,14 @@ impl Kernels {
             }
         }
 
+        let agreed = selftest_kernels(bound_mask, &cand, &reference);
         let mut mismatched = Vec::new();
         let mut untested = Vec::new();
 
         // FFT family (indices 6..12) is bound, tested, and restored as one unit (DESIGN.md s7).
         let fft_mask = 0b111111u32 << 6;
         if (bound_mask & fft_mask) != 0 {
-            if (bound_mask & fft_mask) != fft_mask || !selftest_fft_chain(&cand, &reference) {
+            if (agreed & fft_mask) != fft_mask {
                 for idx in 6..12 {
                     if (bound_mask & (1u32 << idx)) != 0 {
                         mismatched.push(KERNEL_NAMES[idx]);
@@ -559,10 +561,10 @@ impl Kernels {
             }
         }
 
-        // Test each of the other 18 kernels individually against its reference.
+        // Each of the other 18 kernels is tested individually against its reference.
         for idx in (0..6).chain(12..24) {
             if (bound_mask & (1u32 << idx)) != 0 {
-                if !selftest_single_kernel(idx, &cand, &reference) {
+                if (agreed & (1u32 << idx)) == 0 {
                     mismatched.push(KERNEL_NAMES[idx]);
                     cand_ptrs[idx] = ref_ptrs[idx];
                     bound_mask &= !(1u32 << idx);
@@ -706,7 +708,8 @@ fn u64_52_to_f64(u: u64) -> f64 {
     f64::from_bits(u | F64_U52_BITS) - F64_U52_MAGIC
 }
 
-/// Exact signed modular product in `[-0.51p, +0.51p]` for `|a| < 4p`, `|b| < p`, `p < 2^50`.
+/// Exact signed modular product for `|b| < p`, `p < 2^50`: in `(-p, p)` for `|a| < 2p`, and in
+/// `(-1.5p, 1.5p)` for `|a| < 4p`.
 #[inline(always)]
 fn fma_mul_signed(a: f64, b: f64, p: f64, inv_p: f64) -> f64 {
     let h = a * b;
@@ -1287,6 +1290,24 @@ fn fft_deinterleave(src: &[f64], re: &mut [f64], im: &mut [f64]) {
     }
 }
 
+/// Deinterleaves `src` into the front of `re` and `im`, memory unwritten until then, and gives
+/// back what it wrote.
+#[inline(always)]
+fn fft_deinterleave_new<'a>(
+    src: &[f64],
+    re: &'a mut [MaybeUninit<f64>],
+    im: &'a mut [MaybeUninit<f64>],
+) -> (&'a mut [f64], &'a mut [f64]) {
+    let n = src.len() >> 1;
+    let (re, im) = (&mut re[..n], &mut im[..n]);
+    for k in 0..n {
+        re[k].write(src[2 * k]);
+        im[k].write(src[2 * k + 1]);
+    }
+    // Every one of the `n` values of both has been written.
+    unsafe { (re.assume_init_mut(), im.assume_init_mut()) }
+}
+
 #[inline(always)]
 fn fft_reinterleave(re: &[f64], im: &[f64], dst: &mut [f64]) {
     let n = re.len().min(im.len()).min(dst.len() >> 1);
@@ -1383,11 +1404,9 @@ fn fft_fwd_r4_outer(buf: &mut [f64], tw: &[f64], node: usize) {
 fn fft_fwd_l1_iter<const CAP: usize>(buf: &mut [f64], tw: &[f64], node: usize) {
     let sub_n = buf.len() >> 1;
     debug_assert!(sub_n <= CAP && sub_n >= 4 && (sub_n.ilog2() & 1) == 0);
-    let mut re = [0.0f64; CAP];
-    let mut im = [0.0f64; CAP];
-    let re = &mut re[..sub_n];
-    let im = &mut im[..sub_n];
-    fft_deinterleave(buf, re, im);
+    let mut re = [MaybeUninit::uninit(); CAP];
+    let mut im = [MaybeUninit::uninit(); CAP];
+    let (re, im) = fft_deinterleave_new(buf, &mut re, &mut im);
 
     let mut b_loc = 1usize;
     let mut step = sub_n;
@@ -1724,11 +1743,9 @@ fn fft_inv_r4_outer(buf: &mut [f64], inv_tw: &[f64], node: usize, scale: f64) {
 fn fft_inv_l1_iter<const CAP: usize>(buf: &mut [f64], inv_tw: &[f64], node: usize, scale: f64) {
     let sub_n = buf.len() >> 1;
     debug_assert!(sub_n <= CAP && sub_n >= 4 && (sub_n.ilog2() & 1) == 0);
-    let mut re = [0.0f64; CAP];
-    let mut im = [0.0f64; CAP];
-    let re = &mut re[..sub_n];
-    let im = &mut im[..sub_n];
-    fft_deinterleave(buf, re, im);
+    let mut re = [MaybeUninit::uninit(); CAP];
+    let mut im = [MaybeUninit::uninit(); CAP];
+    let (re, im) = fft_deinterleave_new(buf, &mut re, &mut im);
 
     let b4 = sub_n >> 2;
     let base_node = node * b4;
@@ -2119,9 +2136,9 @@ pub unsafe extern "C" fn ref_fft_carry(
                     d_buf[i] = f64_to_i64_51(r_buf[i]);
                 }
             } else {
+                // A damaged value can have any size, or be no number: the check word finds it.
                 for i in 0..len {
-                    // SAFETY: FFT coefficients are finite exact integers inside `[-2^53, 2^53]`.
-                    d_buf[i] = unsafe { r_buf[i].to_int_unchecked::<i64>() };
+                    d_buf[i] = r_buf[i] as i64;
                 }
             }
             for &d in &d_buf[..len] {
@@ -2638,7 +2655,8 @@ fn ntt_fwd_r2_slices(s0: &mut [f64], s1: &mut [f64], w: f64, p: f64, inv_p: f64,
 }
 
 /// Forward radix-4 butterfly using only 2 signed reductions per 4 elements (instead of 4),
-/// maintaining the loop invariant `|x| <= 1.05p` with low vector register pressure.
+/// maintaining the loop invariant `|x| < 1.9p` with low vector register pressure. Products of
+/// sums of such values can lie outside `(-p, p)`, so the last pass reduces its results (`canon`).
 #[inline(always)]
 fn ntt_fwd_r4_slices(
     s0: &mut [f64],
@@ -2660,22 +2678,14 @@ fn ntt_fwd_r4_slices(
             let a1 = s1[i];
             let t2 = fma_mul_shoup(s2[i], w1, w1p, p);
             let t3 = fma_mul_shoup(s3[i], w1, w1p, p);
-            let u0 = fma_canon(a0 + t2, p, inv_p);
-            let u2 = fma_canon(a0 - t2, p, inv_p);
+            let u0 = a0 + t2;
+            let u2 = a0 - t2;
             let v1 = fma_mul_signed(a1 + t3, w2, p, inv_p);
             let v3 = fma_mul_signed(a1 - t3, w3, p, inv_p);
-            let y0 = u0 + v1;
-            let y0 = if y0 >= p { y0 - p } else { y0 };
-            s0[i] = if y0 < 0.0 { y0 + p } else { y0 };
-            let y1 = u0 - v1;
-            let y1 = if y1 >= p { y1 - p } else { y1 };
-            s1[i] = if y1 < 0.0 { y1 + p } else { y1 };
-            let y2 = u2 + v3;
-            let y2 = if y2 >= p { y2 - p } else { y2 };
-            s2[i] = if y2 < 0.0 { y2 + p } else { y2 };
-            let y3 = u2 - v3;
-            let y3 = if y3 >= p { y3 - p } else { y3 };
-            s3[i] = if y3 < 0.0 { y3 + p } else { y3 };
+            s0[i] = fma_canon(u0 + v1, p, inv_p);
+            s1[i] = fma_canon(u0 - v1, p, inv_p);
+            s2[i] = fma_canon(u2 + v3, p, inv_p);
+            s3[i] = fma_canon(u2 - v3, p, inv_p);
         }
     } else {
         for i in 0..q {
@@ -2723,22 +2733,14 @@ fn ntt_fwd_4_canon(buf: &mut [f64], tw: &[f64], node: usize, p: f64, inv_p: f64)
     };
     let t2 = fma_mul_signed(buf[2], w1, p, inv_p);
     let t3 = fma_mul_signed(buf[3], w1, p, inv_p);
-    let u0 = fma_canon(buf[0] + t2, p, inv_p);
-    let u2 = fma_canon(buf[0] - t2, p, inv_p);
+    let u0 = buf[0] + t2;
+    let u2 = buf[0] - t2;
     let v1 = fma_mul_signed(buf[1] + t3, w2, p, inv_p);
     let v3 = fma_mul_signed(buf[1] - t3, w3, p, inv_p);
-    let y0 = u0 + v1;
-    let y0 = if y0 >= p { y0 - p } else { y0 };
-    buf[0] = if y0 < 0.0 { y0 + p } else { y0 };
-    let y1 = u0 - v1;
-    let y1 = if y1 >= p { y1 - p } else { y1 };
-    buf[1] = if y1 < 0.0 { y1 + p } else { y1 };
-    let y2 = u2 + v3;
-    let y2 = if y2 >= p { y2 - p } else { y2 };
-    buf[2] = if y2 < 0.0 { y2 + p } else { y2 };
-    let y3 = u2 - v3;
-    let y3 = if y3 >= p { y3 - p } else { y3 };
-    buf[3] = if y3 < 0.0 { y3 + p } else { y3 };
+    buf[0] = fma_canon(u0 + v1, p, inv_p);
+    buf[1] = fma_canon(u0 - v1, p, inv_p);
+    buf[2] = fma_canon(u2 + v3, p, inv_p);
+    buf[3] = fma_canon(u2 - v3, p, inv_p);
 }
 
 /// Vectorizable batch of terminal 4-point forward butterflies (`step == 4`).
@@ -2757,22 +2759,14 @@ fn ntt_fwd_4_batch(buf: &mut [f64], tw: &[f64], base_node: usize, p: f64, inv_p:
         };
         let t2 = fma_mul_signed(buf[off + 2], w1, p, inv_p);
         let t3 = fma_mul_signed(buf[off + 3], w1, p, inv_p);
-        let u0 = fma_canon(buf[off] + t2, p, inv_p);
-        let u2 = fma_canon(buf[off] - t2, p, inv_p);
+        let u0 = buf[off] + t2;
+        let u2 = buf[off] - t2;
         let v1 = fma_mul_signed(buf[off + 1] + t3, w2, p, inv_p);
         let v3 = fma_mul_signed(buf[off + 1] - t3, w3, p, inv_p);
-        let y0 = u0 + v1;
-        let y0 = if y0 >= p { y0 - p } else { y0 };
-        buf[off] = if y0 < 0.0 { y0 + p } else { y0 };
-        let y1 = u0 - v1;
-        let y1 = if y1 >= p { y1 - p } else { y1 };
-        buf[off + 1] = if y1 < 0.0 { y1 + p } else { y1 };
-        let y2 = u2 + v3;
-        let y2 = if y2 >= p { y2 - p } else { y2 };
-        buf[off + 2] = if y2 < 0.0 { y2 + p } else { y2 };
-        let y3 = u2 - v3;
-        let y3 = if y3 >= p { y3 - p } else { y3 };
-        buf[off + 3] = if y3 < 0.0 { y3 + p } else { y3 };
+        buf[off] = fma_canon(u0 + v1, p, inv_p);
+        buf[off + 1] = fma_canon(u0 - v1, p, inv_p);
+        buf[off + 2] = fma_canon(u2 + v3, p, inv_p);
+        buf[off + 3] = fma_canon(u2 - v3, p, inv_p);
     }
 }
 
@@ -2976,10 +2970,11 @@ fn ntt_inv_r4_canon_slices(
             let u2 = a2 + a3;
             let u3 = fma_mul_shoup(a2 - a3, w3, w3p, p);
             let d2 = fma_reduce_signed(u0 - u2, p, inv_p);
+            let d3 = fma_reduce_signed(u1 - u3, p, inv_p);
             s0[i] = fma_canon(u0 + u2, p, inv_p);
             s1[i] = fma_canon(u1 + u3, p, inv_p);
             s2[i] = fma_fix_neg(fma_mul_shoup(d2, w1, w1p, p), p);
-            s3[i] = fma_fix_neg(fma_mul_signed(u1 - u3, w1, p, inv_p), p);
+            s3[i] = fma_fix_neg(fma_mul_shoup(d3, w1, w1p, p), p);
         }
     } else {
         let w1s = fma_mul_mod(w1, scale, p, inv_p);
@@ -2996,10 +2991,11 @@ fn ntt_inv_r4_canon_slices(
             let o0 = fma_reduce_signed(u0 + u2, p, inv_p);
             let o1 = fma_reduce_signed(u1 + u3, p, inv_p);
             let d2 = fma_reduce_signed(u0 - u2, p, inv_p);
+            let d3 = fma_reduce_signed(u1 - u3, p, inv_p);
             s0[i] = fma_fix_neg(fma_mul_shoup(o0, scale, scp, p), p);
             s1[i] = fma_fix_neg(fma_mul_shoup(o1, scale, scp, p), p);
             s2[i] = fma_fix_neg(fma_mul_shoup(d2, w1s, w1sp, p), p);
-            s3[i] = fma_fix_neg(fma_mul_signed(u1 - u3, w1s, p, inv_p), p);
+            s3[i] = fma_fix_neg(fma_mul_shoup(d3, w1s, w1sp, p), p);
         }
     }
 }
@@ -4976,13 +4972,37 @@ pub fn build_ntt_tables_in<A: std::alloc::Allocator + Copy>(
     (tw, inv_tw)
 }
 
-#[optimize(size)]
+/// Tests the kernels of `bound` against their references, the FFT family as one, and returns those
+/// that agree. The start waits for this, and no test needs the result of another: the two longest,
+/// that of the FFT family and that of `ntt_inv`, run beside the others.
+fn selftest_kernels(bound: u32, cand: &KernelTable, reference: &KernelTable) -> u32 {
+    const FFT: u32 = 0b111111 << 6;
+    const NTT_INV: usize = 14;
+    let agrees = |idx: usize| {
+        (bound & (1 << idx)) != 0 && selftest_single_kernel(idx, cand, reference)
+    };
+    std::thread::scope(|s| {
+        let fft = s.spawn(|| (bound & FFT) == FFT && selftest_fft_chain(cand, reference));
+        let inv = s.spawn(|| agrees(NTT_INV));
+        let mut agreed = 0u32;
+        for idx in (0..6).chain(12..NTT_INV).chain(NTT_INV + 1..24) {
+            agreed |= u32::from(agrees(idx)) << idx;
+        }
+        agreed |= u32::from(inv.join().unwrap()) << NTT_INV;
+        if fft.join().unwrap() {
+            agreed |= FFT;
+        }
+        agreed
+    })
+}
+
 fn selftest_fft_chain(cand: &KernelTable, reference: &KernelTable) -> bool {
     let mut rng = XorShift64(0x5A17_BEEF_CAFE_1234);
     for &(n_complex, coeff_bits, a_num, b_num, den) in &[
         (8usize, 16u64, 1u64, 1u64, 2u64),
         (8, 24, 1, 1, 2),
         (16, 16, 1, 1, 2),
+        (32, 16, 1, 1, 2),
         (64, 16, 1, 1, 2),
         (64, 18, 9, 5, 8),
         (64, 18, 29, 1, 16),
@@ -4991,6 +5011,7 @@ fn selftest_fft_chain(cand: &KernelTable, reference: &KernelTable) -> bool {
         (256, 18, 1, 1, 2),
         (256, 20, 9, 5, 8),
         (256, 20, 29, 1, 16),
+        (512, 16, 1, 1, 2),
         (2048, 14, 1, 1, 2),
     ] {
         let (w, iw, tw, itw) = build_fft_tables(n_complex);
@@ -5062,10 +5083,11 @@ fn selftest_fft_chain(cand: &KernelTable, reference: &KernelTable) -> bool {
             (out, ccfg.check_word, ccfg.max_err)
         };
 
-        for &l1_sub_n in &[u64::MAX, 64, 128, 256, 512, 1024] {
-            for mode in [0u8, 1, 2] {
+        for mode in [0u8, 1, 2] {
+            // The digits are exact, whatever the blocks, so the reference runs once.
+            let (o_r, w_r, _) = run_chain(reference, mode, u64::MAX);
+            for &l1_sub_n in &[u64::MAX, 64, 128, 256, 512, 1024] {
                 let (o_c, w_c, e_c) = run_chain(cand, mode, l1_sub_n);
-                let (o_r, w_r, _) = run_chain(reference, mode, l1_sub_n);
                 if o_c != o_r || w_c != w_r || !(e_c < 0.25) {
                     return false;
                 }
@@ -5075,7 +5097,6 @@ fn selftest_fft_chain(cand: &KernelTable, reference: &KernelTable) -> bool {
     true
 }
 
-#[optimize(size)]
 fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTable) -> bool {
     let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15 ^ (idx as u64));
     match idx {
@@ -5195,8 +5216,8 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
             let p = PRIME_LOC1;
             let pr = NttPrime::new(p, 1);
             let limbs: Vec<u64> = (0..320).map(|_| rng.next()).collect();
-            let count = 33usize;
-            for &b in &[27u64, 50, 96, 204, 300, 385, 413] {
+            let count = 43usize; // 32 + 8 + 3
+            for &b in &[27u64, 50, 60, 96, 124, 156, 188, 204, 300, 385, 413] {
                 let cfg = NttSplitCfg {
                     in_limbs: limbs.len() as u64,
                     start_coeff: 3,
@@ -5240,7 +5261,32 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
                 return false;
             }
             let big_limbs: Vec<u64> = (0..3800).map(|_| rng.next()).collect();
-            for &b_pl in &[204usize, 413] {
+            // Rows of 64, as a tile takes them, with the end of the input inside the last.
+            for &b in &[30u64, 46, 60, 90, 124, 156, 188, 204, 216, 413] {
+                for mode in [NTT_SPLIT_MODE_DIRECT, NTT_SPLIT_MODE_EXTRACT_PLANAR] {
+                    let cfg = NttSplitCfg {
+                        in_limbs: 552 * b / 64,
+                        start_coeff: 0,
+                        count: 192,
+                        coeff_bits: b,
+                        col_stride: 256,
+                        cols_per_row: 64,
+                        p: pr.p,
+                        inv_p: pr.inv_p,
+                        mode,
+                    };
+                    let mut dc = vec![0.0f64; b.div_ceil(48) as usize * ntt_planar_stride(192)];
+                    let mut dr = dc.clone();
+                    unsafe {
+                        (cand.ntt_split)(dc.as_mut_ptr(), big_limbs.as_ptr(), &cfg);
+                        (reference.ntt_split)(dr.as_mut_ptr(), big_limbs.as_ptr(), &cfg);
+                    }
+                    if dc != dr {
+                        return false;
+                    }
+                }
+            }
+            for &b_pl in &[60usize, 90, 124, 156, 188, 204, 413] {
                 let chunks = b_pl.div_ceil(48);
                 for &cnt in &[17usize, 33, 512] {
                     let stride_el = ntt_planar_stride(cnt);
@@ -5325,88 +5371,52 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
         }
         13 | 14 => {
             let p = PRIME_LOC1;
-            for &n in &[1usize, 2, 8, 16, 32, 64, 256, 2048, 4096, 65536] {
+            for &n in &[1usize, 2, 8, 16, 32, 64, 256, 512, 2048, 4096, 65536] {
                 let (tw, itw) = build_ntt_tables(p, n, false);
                 let inv_n = mod_pow_u64(n as u64, p - 2, p);
                 let init: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
-                for &(l1_sub, l2_sub) in &[
-                    (u64::MAX, u64::MAX),
-                    (64, 256),
-                    (128, 1024),
-                    (2048, 32768),
-                ] {
-                    let pr_fwd = NttPrime::with_blocks(p, 1, l1_sub, l2_sub);
-                    let pr_inv = NttPrime::with_blocks(p, inv_n, l1_sub, l2_sub);
-                    let mut dc = init.clone();
-                    let mut dr = init.clone();
+                let b_vec: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
+                // The forms of the inverse: alone, after a factor, after a forward transform
+                // and a factor, and of a square.
+                let run = |kt: &KernelTable, d: &mut [f64], form, scale, l1_sub, l2_sub| {
+                    d.copy_from_slice(&init);
+                    let d = d.as_mut_ptr();
+                    let mut pr = NttPrime::with_blocks(p, scale, l1_sub, l2_sub);
+                    if form >= 1 {
+                        pr.pmul_b = if form == 3 { d.cast_const() } else { b_vec.as_ptr() };
+                    }
+                    if form >= 2 {
+                        pr.fwd_tw = tw.as_ptr();
+                    }
                     unsafe {
                         if idx == 13 {
-                            (cand.ntt_fwd)(dc.as_mut_ptr(), tw.as_ptr(), n as u64, &pr_fwd);
-                            (reference.ntt_fwd)(dr.as_mut_ptr(), tw.as_ptr(), n as u64, &pr_fwd);
+                            (kt.ntt_fwd)(d, tw.as_ptr(), n as u64, &pr);
                         } else {
-                            (cand.ntt_inv)(dc.as_mut_ptr(), itw.as_ptr(), n as u64, &pr_inv);
-                            (reference.ntt_inv)(dr.as_mut_ptr(), itw.as_ptr(), n as u64, &pr_inv);
+                            (kt.ntt_inv)(d, itw.as_ptr(), n as u64, &pr);
                         }
                     }
-                    if dc != dr {
-                        return false;
-                    }
-                    if idx == 14 {
-                        let b_vec: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
-                        let mut pr_pi = pr_inv;
-                        pr_pi.pmul_b = b_vec.as_ptr();
-                        let mut dc_pi = init.clone();
-                        let mut dr_pi = init.clone();
-                        unsafe {
-                            (cand.ntt_inv)(dc_pi.as_mut_ptr(), itw.as_ptr(), n as u64, &pr_pi);
-                            (reference.ntt_inv)(
-                                dr_pi.as_mut_ptr(),
-                                itw.as_ptr(),
-                                n as u64,
-                                &pr_pi,
-                            );
-                        }
-                        if dc_pi != dr_pi {
-                            return false;
-                        }
-
-                        let mut pr_fpi = pr_inv;
-                        pr_fpi.fwd_tw = tw.as_ptr();
-                        pr_fpi.pmul_b = b_vec.as_ptr();
-                        let mut dc_fpi = init.clone();
-                        let mut dr_fpi = init.clone();
-                        unsafe {
-                            (cand.ntt_inv)(dc_fpi.as_mut_ptr(), itw.as_ptr(), n as u64, &pr_fpi);
-                            (reference.ntt_inv)(
-                                dr_fpi.as_mut_ptr(),
-                                itw.as_ptr(),
-                                n as u64,
-                                &pr_fpi,
-                            );
-                        }
-                        if dc_fpi != dr_fpi {
-                            return false;
-                        }
-
-                        let mut dc_sq = init.clone();
-                        let mut dr_sq = init.clone();
-                        let mut pr_sq_c = pr_inv;
-                        pr_sq_c.fwd_tw = tw.as_ptr();
-                        pr_sq_c.pmul_b = dc_sq.as_ptr();
-                        let mut pr_sq_r = pr_inv;
-                        pr_sq_r.fwd_tw = tw.as_ptr();
-                        pr_sq_r.pmul_b = dr_sq.as_ptr();
-                        unsafe {
-                            (cand.ntt_inv)(dc_sq.as_mut_ptr(), itw.as_ptr(), n as u64, &pr_sq_c);
-                            (reference.ntt_inv)(
-                                dr_sq.as_mut_ptr(),
-                                itw.as_ptr(),
-                                n as u64,
-                                &pr_sq_r,
-                            );
-                        }
-                        if dc_sq != dr_sq {
-                            return false;
+                };
+                let (mut want, mut got) = (init.clone(), init.clone());
+                // A row that is a grid itself (`extra_sweeps`) leaves the scale to its columns.
+                let scales: &[u64] = match (idx, n) {
+                    (13, _) => &[1],
+                    (_, 65536) => &[inv_n],
+                    _ => &[inv_n, 1],
+                };
+                for &scale in scales {
+                    for form in 0..if idx == 13 { 1 } else { 4 } {
+                        // Residues are exact, whatever the blocks, so the reference runs once.
+                        run(reference, &mut want, form, scale, u64::MAX, u64::MAX);
+                        for &(l1_sub, l2_sub) in &[
+                            (u64::MAX, u64::MAX),
+                            (64, 256),
+                            (128, 1024),
+                            (2048, 32768),
+                        ] {
+                            run(cand, &mut got, form, scale, l1_sub, l2_sub);
+                            if got != want {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -5431,14 +5441,16 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
                 let (tw, itw) = build_ntt_tables(p, rows, false);
                 let inv_r = mod_pow_u64(rows as u64, p - 2, p);
                 let pr_fwd = NttPrime::new(p, 1);
-                let pr_inv = NttPrime::new(p, inv_r);
                 let init: Vec<f64> = (0..(rows * cols)).map(|_| (rng.next() % p) as f64).collect();
-                for &(l1_r, l2_r, use_scr) in &[
-                    (u64::MAX, u64::MAX, true),
-                    (16, 64, true),
-                    (64, 256, false),
-                    (256, 4096, true),
+                for &(l1_r, l2_r, use_scr, scale) in &[
+                    (u64::MAX, u64::MAX, true, inv_r),
+                    (16, 64, true, inv_r),
+                    (64, 256, false, inv_r),
+                    (256, 4096, true, inv_r),
+                    (u64::MAX, u64::MAX, true, 1),
+                    (16, 64, true, 1),
                 ] {
+                    let pr_inv = NttPrime::new(p, scale);
                     let mut dc = init.clone();
                     let mut dr = init.clone();
                     let cfg = NttColsCfg::with_blocks(
@@ -5467,7 +5479,7 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
         17 => {
             let p = PRIME_LOC1;
             let pr = NttPrime::new(p, 1);
-            for &n in &[0usize, 1, 8, 19, 64] {
+            for &n in &[0usize, 1, 8, 19, 64, 107] {
                 let a: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
                 let b: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
                 let mut dc = vec![0.0f64; n];
@@ -5487,32 +5499,36 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
                 }
             }
             // Also verify fused row-scale mode (`sub_second == cols > 0`).
-            let rows = 4usize;
-            let cols = 16usize;
-            let n = rows * cols;
-            let a: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
-            let row_scales: Vec<f64> = (0..rows).map(|_| (rng.next() % p) as f64).collect();
-            let init: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
-            let mut dc = init.clone();
-            let mut dr = init;
-            let cfg_rs = NttVecCfg {
-                n: n as u64,
-                p: pr.p,
-                inv_p: pr.inv_p,
-                sub_second: cols as u64,
-            };
-            unsafe {
-                (cand.ntt_pmul)(dc.as_mut_ptr(), a.as_ptr(), row_scales.as_ptr(), &cfg_rs);
-                (reference.ntt_pmul)(dr.as_mut_ptr(), a.as_ptr(), row_scales.as_ptr(), &cfg_rs);
+            for &cols in &[16usize, 32, 64] {
+                let rows = 4usize;
+                let n = rows * cols;
+                let a: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
+                let row_scales: Vec<f64> = (0..rows).map(|_| (rng.next() % p) as f64).collect();
+                let init: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
+                let mut dc = init.clone();
+                let mut dr = init;
+                let cfg_rs = NttVecCfg {
+                    n: n as u64,
+                    p: pr.p,
+                    inv_p: pr.inv_p,
+                    sub_second: cols as u64,
+                };
+                unsafe {
+                    (cand.ntt_pmul)(dc.as_mut_ptr(), a.as_ptr(), row_scales.as_ptr(), &cfg_rs);
+                    (reference.ntt_pmul)(dr.as_mut_ptr(), a.as_ptr(), row_scales.as_ptr(), &cfg_rs);
+                }
+                if dc != dr {
+                    return false;
+                }
             }
-            dc == dr
+            true
         }
         18 => {
             let p = PRIME_LOC1;
             let pr = NttPrime::new(p, 1);
             for &sub in &[0u64, 1] {
                 for &null_b1 in &[false, true] {
-                    let n = 37usize;
+                    let n = 107usize; // 64 + 32 + 8 + 3
                     let a1: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
                     let b1: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
                     let a2: Vec<f64> = (0..n).map(|_| (rng.next() % p) as f64).collect();
@@ -5552,7 +5568,7 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
                             wrap_cyclic: u64,
                             segments: usize|
              -> bool {
-                let ps = &all_ps[..k];
+                let ps = &all_ps[all_ps.len() - k..]; // the largest, as a plan takes them
                 let total_bits: f64 = ps.iter().map(|&x| (x as f64).log2()).sum();
                 let k_words = ((total_bits.ceil() as usize) + 6).div_ceil(64).max(2);
                 let primes_f: Vec<f64> = ps.iter().map(|&x| x as f64).collect();
@@ -5585,7 +5601,10 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
                     .map(|&pi| (0..total_res).map(|_| (rng.next() % pi) as f64).collect())
                     .collect();
                 let r_ptrs: Vec<*const f64> = streams.iter().map(|v| v.as_ptr()).collect();
-                let out_per_seg = (((count as u64) * b).div_ceil(64) as usize) + k_words + 2;
+                // As in a run, streams of whole limbs have room for their digits and no more.
+                let bits = (count as u64) * b;
+                let room = if segments > 1 && bits % 64 == 0 { 0 } else { k_words + 2 };
+                let out_per_seg = (bits.div_ceil(64) as usize) + room;
                 let mut dc = vec![0u64; segments * out_per_seg];
                 let mut dr = vec![0u64; segments * out_per_seg];
                 if segments <= 1 {
@@ -5657,17 +5676,28 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
             // and multi-segment NttCrtSegs!
             test_crt(&mut rng, 3, 58, 33, 0, 0, 1)
                 && test_crt(&mut rng, 4, 80, 65, 0, 1, 1)
-                && test_crt(&mut rng, 5, 92, 65, 1, 0, 1)
+                && test_crt(&mut rng, 5, 92, 69, 1, 0, 1)
                 && test_crt(&mut rng, 8, 196, 65, 0, 0, 1)
                 && test_crt(&mut rng, 12, 260, 33, 0, 0, 1)
                 && test_crt(&mut rng, 18, 413, 35, 0, 0, 1)
                 && test_crt(&mut rng, 18, 413, 33, 1, 0, 1)
                 && test_crt(&mut rng, 18, 413, 32, 0, 0, 2)
                 && test_crt(&mut rng, 4, 64, 32, 0, 0, 2)
+                // Four primes and at most 64 bits a digit, past the last 32 coefficients.
+                && test_crt(&mut rng, 4, 64, 37, 0, 0, 1)
+                // The block path, which takes most coefficients of a run: one stream and many.
+                && test_crt(&mut rng, 3, 52, 64, 0, 0, 3)
+                && test_crt(&mut rng, 4, 90, 32, 0, 0, 3)
+                && test_crt(&mut rng, 5, 108, 128, 0, 0, 1)
+                && test_crt(&mut rng, 6, 128, 64, 0, 0, 3)
+                && test_crt(&mut rng, 7, 164, 128, 0, 0, 1)
+                && test_crt(&mut rng, 8, 190, 32, 0, 0, 3)
+                && test_crt(&mut rng, 9, 216, 64, 0, 0, 3)
+                && test_crt(&mut rng, 10, 238, 128, 0, 0, 1)
         }
         20 | 21 => {
             // Includes `cols = 256` (32 blocks of 8) to exercise register-direct and NT block bodies.
-            for &cols in &[16usize, 256] {
+            for &cols in &[16usize, 32, 64, 256] {
                 for &packed in &[0u64, 1] {
                     for &use_nt in &[0u64, 1] {
                         let rows = 4usize;
@@ -5789,5 +5819,50 @@ fn selftest_single_kernel(idx: usize, cand: &KernelTable, reference: &KernelTabl
             true
         }
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod selftest_tests {
+    use super::*;
+
+    /// `ntt_inv` with a fault at the blocking `L1` only.
+    unsafe extern "C" fn faulty_ntt_inv<const L1: u64>(
+        buf: *mut f64,
+        inv_twiddles: *const f64,
+        n: u64,
+        prime: *const NttPrime,
+    ) {
+        unsafe {
+            ref_ntt_inv(buf, inv_twiddles, n, prime);
+            if (*prime).l1_sub == L1 && n == 65_536 {
+                *buf.add(40_000) += 1.0;
+            }
+        }
+    }
+
+    unsafe extern "C" fn bind_faulty<const L1: u64>(table: *mut usize, _abi: u64) {
+        unsafe { *table.add(14) = faulty_ntt_inv::<L1> as *const () as usize };
+    }
+
+    /// A fault of a kernel at any one of its blockings is enough to give the kernel up.
+    #[test]
+    fn a_fault_at_one_blocking_is_found() {
+        let faults: [BindFn; 4] = [
+            bind_faulty::<{ u64::MAX }>,
+            bind_faulty::<64>,
+            bind_faulty::<128>,
+            bind_faulty::<2048>,
+        ];
+        for bind in faults {
+            let (kernels, report) = Kernels::bind_and_verify(bind);
+            assert_eq!(report.mismatched, ["ntt_inv"]);
+            assert_eq!((report.bound_mask, kernels.bound_mask), (0, 0));
+            assert_eq!(kernels.active.as_raw_ptrs(), kernels.reference.as_raw_ptrs());
+        }
+        // One that is right at all of them stays.
+        let (kernels, report) = Kernels::bind_and_verify(bind_faulty::<7>);
+        assert_eq!((report.mismatched.len(), report.bound_mask), (0, 1 << 14));
+        assert_ne!(kernels.active.as_raw_ptrs(), kernels.reference.as_raw_ptrs());
     }
 }

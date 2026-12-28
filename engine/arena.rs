@@ -25,6 +25,7 @@
 use std::alloc::{AllocError, Allocator, GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -3082,14 +3083,18 @@ fn end_for_lost_room(kind: ArenaKind, size: usize) -> ! {
             a.soft_cap_bytes.load(Ordering::Relaxed) as u64,
         )
     });
-    match held {
-        Some((backed, cap)) => eprintln!(
+    // A report that cannot be written is lost; the exit code still tells how the run ended.
+    let mut err = std::io::stderr();
+    let _ = match held {
+        Some((backed, cap)) => writeln!(
+            err,
             "suPiposition failed: the system has no room for {size} more bytes of {kind:?}: the arenas hold {backed} of the {cap} bytes the plan committed, and the system refused the rest"
         ),
-        None => eprintln!(
+        None => writeln!(
+            err,
             "suPiposition failed: the system has no room for {size} more bytes of {kind:?}"
         ),
-    }
+    };
     std::process::exit(1);
 }
 

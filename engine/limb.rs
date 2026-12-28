@@ -10,6 +10,7 @@
 
 use std::alloc::Allocator;
 use std::cmp::Ordering;
+use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering as AtomicOrd;
 
 use crate::arena::{NumbersAlloc, ScratchAlloc};
@@ -478,6 +479,56 @@ pub fn trim_limbs<A: Allocator>(limbs: &mut Vec<u64, A>) {
     }
 }
 
+/// Fills `out`, which may be unwritten memory, with the limbs of `src` from `at` on, moved down by
+/// `down` bits (below 64), and gives it back as limbs. Above the end of `src` there are zeros.
+/// Moved up by `up` bits, a number has at limb `i` what this gives at `i - 1` for `64 - up`.
+#[inline]
+pub(crate) fn shr_window<'a>(
+    out: &'a mut [MaybeUninit<u64>],
+    src: &[u64],
+    at: usize,
+    down: u32,
+) -> &'a mut [u64] {
+    let src = src.get(at..).unwrap_or_default();
+    let (held, above) = out.split_at_mut(out.len().min(src.len()));
+    if down == 0 {
+        held.write_copy_of_slice(&src[..held.len()]);
+    } else if let Some((top, low)) = src.split_last() {
+        for ((to, lo), hi) in held.iter_mut().zip(low).zip(&src[1..]) {
+            to.write(hi.funnel_shr(*lo, down));
+        }
+        // The last limb of `src` has nothing above it.
+        if let Some(to) = held.get_mut(low.len()) {
+            to.write(top >> down);
+        }
+    }
+    above.fill(MaybeUninit::new(0));
+    // Every limb has been written: `held` by one of the two ways, `above` with zeros.
+    unsafe { out.assume_init_mut() }
+}
+
+/// Fills `out` with the limbs of `src` from `at` on, of `src` moved up by `up` bits (below 64).
+#[inline]
+fn shl_window<'a>(
+    out: &'a mut [MaybeUninit<u64>],
+    src: &[u64],
+    at: usize,
+    up: u32,
+) -> &'a mut [u64] {
+    if up == 0 {
+        return shr_window(out, src, at, 0);
+    }
+    if at > 0 {
+        return shr_window(out, src, at - 1, 64 - up);
+    }
+    // Nothing lies below the first limb.
+    if let Some((first, rest)) = out.split_first_mut() {
+        first.write(src.first().map_or(0, |low| low << up));
+        shr_window(rest, src, 0, 64 - up);
+    }
+    unsafe { out.assume_init_mut() }
+}
+
 pub fn shl_limbs(limbs: &[u64], shift_bits: u64) -> LimbVec {
     if limbs.is_empty() {
         return empty_limb_vec();
@@ -486,21 +537,10 @@ pub fn shl_limbs(limbs: &[u64], shift_bits: u64) -> LimbVec {
     let bit_shift = (shift_bits & 63) as u32;
     let out_len = limbs.len() + word_shift + usize::from(bit_shift != 0);
     let mut out = take_limb_buf_uninit(out_len);
-    let out_ptr = out.as_mut_ptr();
+    let (zeros, data) = out.spare_capacity_mut()[..out_len].split_at_mut(word_shift);
+    zeros.fill(MaybeUninit::new(0));
+    shl_window(data, limbs, 0, bit_shift);
     unsafe {
-        if word_shift > 0 {
-            std::ptr::write_bytes(out_ptr, 0, word_shift);
-        }
-        if bit_shift == 0 {
-            std::ptr::copy_nonoverlapping(limbs.as_ptr(), out_ptr.add(word_shift), limbs.len());
-        } else {
-            let dst = std::slice::from_raw_parts_mut(out_ptr.add(word_shift), limbs.len() + 1);
-            dst[0] = limbs[0] << bit_shift;
-            for i in 1..limbs.len() {
-                dst[i] = limbs[i].funnel_shl(limbs[i - 1], bit_shift);
-            }
-            dst[limbs.len()] = limbs[limbs.len() - 1] >> (64 - bit_shift);
-        }
         out.set_len(out_len);
     }
     trim_limbs(&mut out);
@@ -535,47 +575,16 @@ pub fn shl_limbs_par(
             }
         });
     }
-    let n = limbs.len();
-    let num_chunks = n.div_ceil(chunk);
-    if bit_shift == 0 {
-        sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
-            let start = ci * chunk;
-            let end = (start + chunk).min(n);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    limbs.as_ptr().add(start),
-                    (out_ptr as *mut u64).add(word_shift + start),
-                    end - start,
-                );
-            }
-        });
-    } else {
-        sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
-            let start = ci * chunk;
-            let end = (start + chunk).min(n);
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (out_ptr as *mut u64).add(word_shift + start),
-                    end - start,
-                )
-            };
-            if start == 0 {
-                dst[0] = limbs[0] << bit_shift;
-                for i in 1..end {
-                    dst[i] = limbs[i].funnel_shl(limbs[i - 1], bit_shift);
-                }
-            } else {
-                for i in start..end {
-                    dst[i - start] = limbs[i].funnel_shl(limbs[i - 1], bit_shift);
-                }
-            }
-        });
-        unsafe {
-            (out_ptr as *mut u64)
-                .add(word_shift + n)
-                .write(limbs[n - 1] >> (64 - bit_shift));
-        }
-    }
+    let n = out_len - word_shift;
+    sched.par_for_leaf_max(n.div_ceil(chunk), 1, max_workers, |ci| {
+        let start = ci * chunk;
+        let len = chunk.min(n - start);
+        let dst = unsafe {
+            let at = (out_ptr as *mut MaybeUninit<u64>).add(word_shift + start);
+            std::slice::from_raw_parts_mut(at, len)
+        };
+        shl_window(dst, limbs, start, bit_shift);
+    });
     unsafe {
         out.set_len(out_len);
     }
@@ -591,18 +600,8 @@ pub fn shr_limbs(limbs: &[u64], shift_bits: u64) -> LimbVec {
     let bit_shift = (shift_bits & 63) as u32;
     let rem_len = limbs.len() - word_shift;
     let mut out = take_limb_buf_uninit(rem_len);
-    let out_ptr = out.as_mut_ptr();
+    shr_window(&mut out.spare_capacity_mut()[..rem_len], limbs, word_shift, bit_shift);
     unsafe {
-        if bit_shift == 0 {
-            std::ptr::copy_nonoverlapping(limbs.as_ptr().add(word_shift), out_ptr, rem_len);
-        } else {
-            let src = &limbs[word_shift..];
-            let dst = std::slice::from_raw_parts_mut(out_ptr, rem_len);
-            for i in 0..rem_len - 1 {
-                dst[i] = src[i + 1].funnel_shr(src[i], bit_shift);
-            }
-            dst[rem_len - 1] = src[rem_len - 1] >> bit_shift;
-        }
         out.set_len(rem_len);
     }
     trim_limbs(&mut out);
@@ -627,36 +626,14 @@ pub fn shr_limbs_par(
     let mut out = take_limb_buf_uninit(rem_len);
     let out_ptr = out.as_mut_ptr() as usize;
     let chunk = if rem_len >= 65_536 { 16_384usize } else { 4_096usize };
-    let num_chunks = rem_len.div_ceil(chunk);
-    if bit_shift == 0 {
-        sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
-            let start = ci * chunk;
-            let end = (start + chunk).min(rem_len);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    limbs.as_ptr().add(word_shift + start),
-                    (out_ptr as *mut u64).add(start),
-                    end - start,
-                );
-            }
-        });
-    } else {
-        sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
-            let start = ci * chunk;
-            let end = (start + chunk).min(rem_len);
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut((out_ptr as *mut u64).add(start), end - start)
-            };
-            let pair_end = end.min(rem_len - 1);
-            for i in start..pair_end {
-                dst[i - start] =
-                    limbs[word_shift + i + 1].funnel_shr(limbs[word_shift + i], bit_shift);
-            }
-            if end == rem_len {
-                dst[rem_len - 1 - start] = limbs[word_shift + rem_len - 1] >> bit_shift;
-            }
-        });
-    }
+    sched.par_for_leaf_max(rem_len.div_ceil(chunk), 1, max_workers, |ci| {
+        let start = ci * chunk;
+        let len = chunk.min(rem_len - start);
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut((out_ptr as *mut MaybeUninit<u64>).add(start), len)
+        };
+        shr_window(dst, limbs, word_shift + start, bit_shift);
+    });
     unsafe {
         out.set_len(rem_len);
     }
@@ -1262,52 +1239,20 @@ impl<'a> Shifted<'a> {
 
     /// Limbs `[start, start + len)` of the shifted number: a pointer straight into `limbs` when
     /// they lie there unshifted, else they are written to `scratch` and that is returned.
-    fn chunk(&self, start: usize, len: usize, scratch: &mut [u64]) -> *const u64 {
+    fn chunk(&self, start: usize, len: usize, scratch: &mut [MaybeUninit<u64>]) -> *const u64 {
         if self.bit_shift == 0
             && start >= self.word_shift
             && start + len <= self.word_shift + self.limbs.len()
         {
             return unsafe { self.limbs.as_ptr().add(start - self.word_shift) };
         }
-        let dst = &mut scratch[..len];
-        let n = self.limbs.len();
-        let up = self.bit_shift;
-        // Zero limbs below the data, then the data from source limb `j` on.
+        // Zero limbs below the data, then the data.
         let below = self.word_shift.saturating_sub(start).min(len);
-        dst[..below].fill(0);
-        let mut d = below;
-        if d < len {
-            let mut j = start + d - self.word_shift;
-            if up == 0 {
-                let cnt = n.saturating_sub(j).min(len - d);
-                if cnt > 0 {
-                    dst[d..d + cnt].copy_from_slice(&self.limbs[j..j + cnt]);
-                    d += cnt;
-                }
-            } else {
-                let cnt = n.saturating_sub(j).min(len - d);
-                if cnt > 0 {
-                    let mut k = 0usize;
-                    if j == 0 {
-                        dst[d] = self.limbs[0] << up;
-                        k = 1;
-                    }
-                    while k < cnt {
-                        dst[d + k] = self.limbs[j + k].funnel_shl(self.limbs[j + k - 1], up);
-                        k += 1;
-                    }
-                    d += cnt;
-                    j += cnt;
-                }
-                if d < len && j == n && n > 0 {
-                    // The limb just above the data holds the bits shifted out of its top limb.
-                    dst[d] = self.limbs[n - 1] >> (64 - up);
-                    d += 1;
-                }
-            }
-        }
-        dst[d..].fill(0);
-        dst.as_ptr()
+        let (zeros, data) = scratch[..len].split_at_mut(below);
+        zeros.fill(MaybeUninit::new(0));
+        let at = (start + below).saturating_sub(self.word_shift);
+        shl_window(data, self.limbs, at, self.bit_shift);
+        scratch.as_ptr() as *const u64
     }
 }
 
@@ -1330,8 +1275,8 @@ fn add_sub_shifted_seq(
     let mut out = take_limb_buf_uninit(n + 1);
     let out_ptr = out.as_mut_ptr();
     const CHUNK: usize = 1024;
-    let mut sc_x = [0u64; CHUNK];
-    let mut sc_y = [0u64; CHUNK];
+    let mut sc_x = [MaybeUninit::uninit(); CHUNK];
+    let mut sc_y = [MaybeUninit::uninit(); CHUNK];
     let min_ws = x.word_shift.min(y.word_shift).min(n);
     if min_ws > 0 {
         unsafe {
@@ -1341,7 +1286,7 @@ fn add_sub_shifted_seq(
     let mut s = min_ws;
     let mut c_in = 0u64;
     while s < n {
-        if s >= y.len() && x.bit_shift == 0 && c_in == 0 {
+        if s >= y.len().max(x.word_shift) && x.bit_shift == 0 && c_in == 0 {
             let rem_x = x.limbs.len().saturating_sub(s.saturating_sub(x.word_shift));
             let cp = rem_x.min(n - s);
             unsafe {
@@ -1420,8 +1365,8 @@ fn add_sub_shifted_par(
     let mut carries = vec![0u64; num_chunks];
     let carries_ptr = carries.as_mut_ptr() as usize;
     sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
-        let mut sc_x = [0u64; CHUNK];
-        let mut sc_y = [0u64; CHUNK];
+        let mut sc_x = [MaybeUninit::uninit(); CHUNK];
+        let mut sc_y = [MaybeUninit::uninit(); CHUNK];
         let s = ci * CHUNK;
         let len = (s + CHUNK).min(n) - s;
         let px = x.chunk(s, len, &mut sc_x);
@@ -1598,7 +1543,7 @@ pub fn add_bignum_into_par(
         num_chunks,
         1,
         max_workers,
-        || vec![0u64; CHUNK],
+        || Box::new_uninit_slice(CHUNK),
         |scratch, ci| {
             let s = ci * CHUNK;
             let len = (s + CHUNK).min(n) - s;
@@ -1608,7 +1553,8 @@ pub fn add_bignum_into_par(
             let c = unsafe {
                 if have == 0 && !b_is_larger {
                     // Only `a` reaches up here: its limbs go straight into place.
-                    let px = x.chunk(s, len, std::slice::from_raw_parts_mut(dst, len));
+                    let to = std::slice::from_raw_parts_mut(dst as *mut MaybeUninit<u64>, len);
+                    let px = x.chunk(s, len, to);
                     if !std::ptr::eq(px, dst as *const u64) {
                         std::ptr::copy_nonoverlapping(px, dst, len);
                     }
@@ -2557,5 +2503,132 @@ mod shifted_add_tests {
         drop(word);
         put_limb_buf(v);
         put_limb_buf(w);
+    }
+}
+
+#[cfg(test)]
+mod shift_tests {
+    use super::*;
+
+    /// 64 bits of a number from bit `at` on; outside the number there are zeros.
+    fn bits_from(limbs: &[u64], at: i64) -> u64 {
+        let limb = |i: i64| usize::try_from(i).ok().and_then(|i| limbs.get(i)).copied();
+        let (i, b) = (at.div_euclid(64), at.rem_euclid(64) as u32);
+        let pair = [limb(i).unwrap_or(0), limb(i + 1).unwrap_or(0)];
+        (((pair[1] as u128) << 64 | pair[0] as u128) >> b) as u64
+    }
+
+    fn number(len: usize) -> Vec<u64> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (len as u64);
+        let mut v: Vec<u64> = (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            })
+            .collect();
+        *v.last_mut().unwrap() |= 1;
+        v
+    }
+
+    /// A shift up or down is the number read from another bit on, with one worker and with
+    /// several, for lengths about those of the chunks and for shifts of whole limbs, of a few bits,
+    /// of both, up to the end of the number and past it.
+    #[test]
+    fn shifts_read_the_number_from_another_bit() {
+        let prof = crate::tier::Profile::synthetic(
+            4,
+            8,
+            32 * 1024,
+            512 * 1024,
+            8 * 1024 * 1024,
+            512 * 1024 * 1024,
+            &[],
+            &[],
+        );
+        let sched = crate::par::Scheduler::new(&crate::tier::Shares::from_profile(&prof), None);
+        let lens = [1, 2, 3, 9, 4_095, 8_191, 8_192, 8_193, 65_535, 65_536, 65_537];
+        for n in lens {
+            let v = number(n);
+            let bits = (n as u64) * 64;
+            let near = [0, 1, 31, 63, 64, 65, 5 * 64 + 17, 4_096 * 64, 9_000 * 64 + 7];
+            let end = [bits - 64, bits - 1, bits, bits + 9, bits + 200 * 64];
+            for by in near.into_iter().chain(end) {
+                let len_up = n + (by as usize).div_ceil(64);
+                let mut up: Vec<u64> =
+                    (0..len_up).map(|i| bits_from(&v, (i as i64) * 64 - by as i64)).collect();
+                let mut down: Vec<u64> =
+                    (0..n).map(|i| bits_from(&v, (i as i64) * 64 + by as i64)).collect();
+                trim_limbs(&mut up);
+                trim_limbs(&mut down);
+                assert!(shl_limbs(&v, by)[..] == up[..], "{n} limbs up {by}");
+                assert!(shr_limbs(&v, by)[..] == down[..], "{n} limbs down {by}");
+                for workers in [1, 8] {
+                    let got = shl_limbs_par(&v, by, &sched, workers);
+                    assert!(got[..] == up[..], "{n} limbs up {by}, {workers} workers");
+                    let got = shr_limbs_par(&v, by, &sched, workers);
+                    assert!(got[..] == down[..], "{n} limbs down {by}, {workers} workers");
+                }
+            }
+        }
+        assert!(shl_limbs(&[], 77).is_empty() && shr_limbs(&[], 77).is_empty());
+    }
+
+    /// A sum is right where one number lies wholly below the lowest limb of the other, with fewer
+    /// zeros between them than the sum takes at once, and with more.
+    #[test]
+    fn a_sum_spans_the_zeros_between_two_numbers() {
+        let kernels = Kernels::reference_only();
+        let (low, high) = (number(5), number(3));
+        let small = BigNum::from_limbs(low.clone(), false, 0, &kernels);
+        for zeros in [5usize, 1_023, 1_024, 1_025, 5_000] {
+            for by in [0i64, 7] {
+                let up = (zeros as i64) * 64 + by;
+                let large = BigNum::from_limbs(high.clone(), false, up as u64, &kernels);
+                let limb = |i: i64| bits_from(&low, i * 64) | bits_from(&high, i * 64 - up);
+                let mut want: Vec<u64> = (0..zeros as i64 + 4).map(limb).collect();
+                trim_limbs(&mut want);
+                for (a, b) in [(&large, &small), (&small, &large)] {
+                    let sum = add_bignum(&kernels, a, b);
+                    assert!(sum.limbs[..] == want[..], "{zeros} zero limbs and {by} bits");
+                    assert_eq!(sum.w0(), compute_limbs_w0(&kernels, &sum.limbs));
+                    let rest = sub_bignum(&kernels, &sum, b);
+                    assert!(rest.limbs[..] == a.materialize_shift(&kernels).limbs[..]);
+                }
+            }
+        }
+    }
+
+    /// A window of a shifted number has every limb written, the zeros below and above the number
+    /// too, wherever it begins and ends.
+    #[test]
+    fn a_window_has_every_limb_written() {
+        const ROOM: usize = 40;
+        let v = number(12);
+        for by in [0u32, 1, 17, 63] {
+            for at in [0usize, 1, 5, 11, 12, 13, 30] {
+                for len in [0usize, 1, 2, 7, 11, 12, 13, ROOM] {
+                    let mut room = [MaybeUninit::new(u64::MAX / 5); ROOM];
+                    let first = (at as i64) * 64 + by as i64;
+                    let want: Vec<u64> =
+                        (0..len).map(|i| bits_from(&v, first + (i as i64) * 64)).collect();
+                    let got = shr_window(&mut room[..len], &v, at, by);
+                    assert_eq!(got, want, "down {by} from limb {at}");
+                }
+                for zeros in [0usize, 1, 9, 45] {
+                    let number = Shifted::new(&v, (zeros as u64) * 64 + by as u64);
+                    let mut room = [MaybeUninit::new(u64::MAX / 5); ROOM];
+                    let got = number.chunk(at, ROOM, &mut room);
+                    // Where no limb is moved the window may be the number itself.
+                    let got = unsafe { std::slice::from_raw_parts(got, ROOM) };
+                    for (i, &limb) in got.iter().enumerate() {
+                        let first_bit = (at + i) as i64 * 64 - number.word_shift as i64 * 64;
+                        assert_eq!(limb, bits_from(&v, first_bit - by as i64), "{zeros} {by} {at}");
+                        assert_eq!(limb, number.limb(at + i), "{zeros} {by} {at}");
+                    }
+                }
+            }
+        }
     }
 }

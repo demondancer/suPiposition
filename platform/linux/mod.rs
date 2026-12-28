@@ -5,13 +5,14 @@
 //! - Outputs: Populated `Profile`, `LinuxThreadPlacer`, `LinuxRegionMapper`, direct-I/O async
 //!   `LinuxSsdMember` (`O_DIRECT` + Linux kernel AIO with all batch ranges in flight at once,
 //!   5 s kernel timeout, raw `BLKGETSIZE64` support, and on-demand file growth), and timed
-//!   `LinuxOutputSinkFactory`, whose file leaves no more digits unwritten than the run has room for.
+//!   `LinuxOutputSinkFactory`, whose file holds no more digits unwritten than there is room for.
 //! - Data format: Standard library + raw `libc` / Linux kernel syscall ABI with zero external crates.
 //! - Work & bytes moved: Startup sysfs topology discovery; zero-copy direct NVMe/SSD transfers
-//!   when 4096-aligned (aligned bounce buffer only for unaligned edges).
+//!   when 4096-aligned (aligned bounce buffer only for unaligned edges); digits copied once, by
+//!   the workers, into buffers that a thread of the file writes directly, or into the file cache.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
@@ -19,10 +20,12 @@ use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 #[cfg(not(unix))]
 use crate::unix_stand_in::FileExt;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use engine::OutputSinkFactory;
 use engine::arena::{MappingReport, RegionMapper};
@@ -43,6 +46,8 @@ unsafe extern "C" {
     fn ioctl(fd: i32, request: usize, ...) -> i32;
     #[cfg(unix)]
     fn fstatfs(fd: i32, buf: *mut LinuxStatFs) -> i32;
+    #[cfg(unix)]
+    fn pwritev(fd: i32, iov: *const std::io::IoSlice<'_>, count: i32, offset: i64) -> isize;
     #[cfg(unix)]
     fn sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i32;
 }
@@ -95,11 +100,9 @@ const BLKGETSIZE64: usize = 0x8008_1272;
 const IOCB_CMD_PREAD: u16 = 0;
 #[cfg(unix)]
 const IOCB_CMD_PWRITE: u16 = 1;
-#[cfg(unix)]
-const IOCB_CMD_FSYNC: u16 = 2;
 
 const SSD_IO_TIMEOUT_SECS: f64 = 5.0;
-const OUTPUT_IO_TIMEOUT_SECS: f64 = 30.0;
+const OUTPUT_IO_TIMEOUT_SECS: u32 = 30;
 const SSD_MAX_IRP_BYTES: usize = 8 * 1024 * 1024;
 const RECORD_INIT_BYTES: u64 = 128 * 1024;
 #[cfg(unix)]
@@ -1244,187 +1247,380 @@ impl ExtentMember for LinuxSsdMember {
     }
 }
 
-struct LinuxDigitSink {
-    file: File,
-    full_size: u64,
-    #[cfg(unix)]
-    aio_ctx: Mutex<u64>,
-    /// Most bytes of the file that may wait in the kernel's cache for the disk.
-    room: AtomicU64,
-    unwritten: Mutex<Unwritten>,
-    /// Signaled whenever less is unwritten, or another range can be waited for.
-    written: Condvar,
+/// The digit file is written in blocks of this size, at multiples of it in the file and in
+/// memory, as direct transfers require.
+const DIGIT_BLOCK: usize = 4096;
+/// A call to the file takes no further buffer once it has this many bytes, or this many buffers.
+const DIGIT_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+const DIGIT_BATCH_BUFFERS: usize = 1024;
+
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+struct DigitBlock([u8; DIGIT_BLOCK]);
+
+/// The bytes of whole blocks.
+fn bytes_of(blocks: &[DigitBlock]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr().cast(), size_of_val(blocks)) }
 }
 
-/// Digits that the kernel has taken from the program and has not yet brought to the disk.
+/// The digit file of a run. A worker copies its digits into buffers and goes on with the
+/// conversion, while a thread of the file's own writes them past the kernel's cache. Workers that
+/// wrote into that cache would stand waiting for one another, because the kernel lets one thread
+/// at a time do so. More writers than one would wait as well: a scheduler that gives the threads
+/// turns at the drive keeps it idle between them.
 ///
-/// A job held to a memory limit is charged for those pages until they are written, and a write
-/// that finds no room for its own pages cannot wait for them: the kernel ends the program. So
-/// the sink itself waits for the digits it wrote first before more than its room is unwritten.
+/// Where direct transfers do not pay, one copy into the cache is better than two: the workers put
+/// their digits there themselves, and the writer waits until the kernel has them on the disk.
+struct LinuxDigitSink(Arc<DigitFile>);
+
+struct DigitFile {
+    /// The file through the kernel's cache.
+    cached: File,
+    /// The file for direct transfers, where they pay.
+    direct: Option<File>,
+    full_size: u64,
+    /// Seconds in which the writer has to get something done, and as many for each MiB under way.
+    patience: u32,
+    state: Mutex<DigitState>,
+    /// Signaled when there is something to do for the writer.
+    work: Condvar,
+    /// Signaled whenever the writer has done something.
+    done: Condvar,
+}
+
 #[derive(Default)]
-struct Unwritten {
-    /// Ranges of the file (offset and length), oldest first.
-    ranges: VecDeque<(u64, u64)>,
-    /// Bytes of those ranges and of the ones that a thread is writing or waiting for.
-    bytes: u64,
-    #[cfg(test)]
-    most: u64,
+struct DigitState {
+    /// Digits that wait for the writer, by their offset in the file.
+    queue: BTreeMap<u64, Waiting>,
+    /// The part of the file that the writer is at.
+    under_way: Range<u64>,
+    /// Bytes of the digits that are being copied, wait, or are under way, and the most there may
+    /// be (one chunk alone may be larger).
+    held: usize,
+    room: usize,
+    /// Blocks that a chunk covers only in part, until the writer gets them, by their offset in the
+    /// file.
+    parts: BTreeMap<u64, PartBlock>,
+    /// The file was given digits after it was last flushed.
+    dirty: bool,
+    /// The writer is to flush the file.
+    flush: bool,
+    closing: bool,
+    /// How many times the writer has done something.
+    finished: u64,
+    /// The error that has stopped the writing.
+    failed: Option<String>,
 }
 
-impl Drop for LinuxDigitSink {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Ok(ctx) = self.aio_ctx.lock() {
-            aio_destroy_ctx(*ctx);
-        }
-    }
+struct Waiting {
+    bytes: usize,
+    /// The whole blocks that they are, or nothing when the kernel has them in its cache.
+    blocks: Vec<DigitBlock>,
 }
 
-impl LinuxDigitSink {
-    fn new(file: File, full_size: u64) -> Self {
-        Self {
-            file,
-            full_size,
-            #[cfg(unix)]
-            aio_ctx: Mutex::new(aio_setup_ctx(32)),
-            room: AtomicU64::new(u64::MAX),
-            unwritten: Mutex::new(Unwritten::default()),
-            written: Condvar::new(),
-        }
-    }
+/// A block of the file that a chunk covers only in part.
+struct PartBlock {
+    block: Vec<DigitBlock>,
+    /// Which of its bytes have come.
+    come: Vec<bool>,
+}
 
-    /// Waits until `bytes` more may be unwritten and counts them. Digits that alone are more
-    /// than the room go when nothing else is unwritten.
-    fn make_room(&self, bytes: u64) -> Result<(), String> {
-        let room = self.room.load(Ordering::Relaxed);
-        let mut u = self.unwritten.lock().unwrap();
-        while u.bytes > 0 && u.bytes.saturating_add(bytes) > room {
-            let Some((offset, len)) = u.ranges.pop_front() else {
-                u = self.written.wait(u).unwrap();
-                continue;
-            };
-            drop(u);
-            let done = self.write_out(offset, len, true);
-            u = self.unwritten.lock().unwrap();
-            u.bytes -= len;
-            self.written.notify_all();
-            done?;
-        }
-        u.bytes += bytes;
-        #[cfg(test)]
+type DigitGuard<'a> = MutexGuard<'a, DigitState>;
+
+impl DigitState {
+    /// Takes the first digits that wait, with those that follow them in the file.
+    fn next_batch(&mut self) -> Option<Vec<Vec<DigitBlock>>> {
+        let start = *self.queue.first_key_value()?.0;
+        let mut end = start;
+        let mut batch = Vec::new();
+        while end - start < DIGIT_BATCH_BYTES
+            && batch.len() < DIGIT_BATCH_BUFFERS
+            && let Some(digits) = self.queue.remove(&end)
         {
-            u.most = u.most.max(u.bytes);
+            end += digits.bytes as u64;
+            batch.push(digits.blocks);
+        }
+        self.under_way = start..end;
+        Some(batch)
+    }
+
+    /// Whether digits that were given before are still on their way to a part of the file.
+    fn on_the_way_to(&self, part: &Range<u64>) -> bool {
+        let meets = |at: u64, end: u64| at < part.end && part.start < end;
+        // (Those that wait have no byte in common, so the last to begin is the last to end.)
+        let last = self.queue.range(..part.end).next_back();
+        meets(self.under_way.start, self.under_way.end)
+            || last.is_some_and(|(&at, digits)| meets(at, at + digits.bytes as u64))
+    }
+}
+
+impl DigitFile {
+    /// The state, unless an error has stopped the writing.
+    fn state(&self) -> Result<DigitGuard<'_>, String> {
+        Self::unless_failed(self.state.lock().unwrap())
+    }
+
+    fn unless_failed(st: DigitGuard<'_>) -> Result<DigitGuard<'_>, String> {
+        match st.failed.clone() {
+            Some(e) => Err(e),
+            None => Ok(st),
+        }
+    }
+
+    /// Waits until the writer has done something. A drive that lets it do nothing for too long is
+    /// given up. The time is counted in turns of a second, so that it does not run out while the
+    /// whole program is stopped.
+    fn wait<'a>(&'a self, mut st: DigitGuard<'a>) -> Result<DigitGuard<'a>, String> {
+        let before = st.finished;
+        let mut seconds = 0;
+        loop {
+            let nothing = |st: &mut DigitState| st.finished == before && st.failed.is_none();
+            let (next, turn) =
+                self.done.wait_timeout_while(st, Duration::from_secs(1), nothing).unwrap();
+            st = next;
+            if !turn.timed_out() {
+                return Self::unless_failed(st);
+            }
+            seconds += 1;
+            let mib_under_way = (st.under_way.end - st.under_way.start) >> 20;
+            if seconds >= u64::from(self.patience) * (1 + mib_under_way) {
+                let e = format!("Output file operation timed out after {seconds}s");
+                st.failed = Some(e.clone());
+                return Err(e);
+            }
+        }
+    }
+
+    /// Waits until there is room for the digits of a part of the file, and until none that were
+    /// given before are on their way to it. More digits than there is room for go alone.
+    fn make_way(&self, part: &Range<u64>) -> Result<DigitGuard<'_>, String> {
+        let len = (part.end - part.start) as usize;
+        let mut st = self.state()?;
+        while st.held > 0 && (st.held + len > st.room || st.on_the_way_to(part)) {
+            st = self.wait(st)?;
+        }
+        Ok(st)
+    }
+
+    /// Copies whole blocks and leaves them to the writer.
+    fn pass_on(&self, offset: u64, blocks: &[[u8; DIGIT_BLOCK]]) -> Result<(), String> {
+        let part = offset..(offset + size_of_val(blocks) as u64);
+        let mut st = self.make_way(&part)?;
+        st.held += size_of_val(blocks);
+        st.dirty = true;
+        st.parts.retain(|at, _| !part.contains(at));
+        drop(st);
+        let mut copy = Vec::<DigitBlock>::with_capacity(blocks.len());
+        // (The digits come from any address, so they are copied as bytes.)
+        unsafe {
+            let (from, to) = (blocks.as_ptr(), copy.as_mut_ptr().cast());
+            std::ptr::copy_nonoverlapping::<[u8; DIGIT_BLOCK]>(from, to, blocks.len());
+            copy.set_len(blocks.len());
+        }
+        let digits = Waiting { bytes: size_of_val(blocks), blocks: copy };
+        self.state.lock().unwrap().queue.insert(offset, digits);
+        self.work.notify_one();
+        Ok(())
+    }
+
+    /// Puts digits into the kernel's cache. The workers take turns at it by holding the state: at
+    /// the kernel's own lock those that wait would take the processors' time. A file with more
+    /// digits than there is room for starts on its way to the disk at once, and the writer waits
+    /// for that.
+    fn pass_through_cache(&self, offset: u64, digits: &[u8]) -> Result<(), String> {
+        let bytes = digits.len();
+        let part = offset..(offset + bytes as u64);
+        let mut st = self.make_way(&part)?;
+        self.write_cached(offset, digits).inspect_err(|e| st.failed = Some(e.clone()))?;
+        st.dirty = true;
+        if self.full_size <= st.room as u64 {
+            return Ok(());
+        }
+        st.held += bytes;
+        drop(st);
+        let started = self.write_out(&part, false);
+        let digits = Waiting { bytes, blocks: Vec::new() };
+        self.state.lock().unwrap().queue.insert(offset, digits);
+        self.work.notify_one();
+        started
+    }
+
+    /// Keeps digits of a block that has others as well, and leaves it to the writer when all of
+    /// them have come.
+    fn keep(&self, offset: u64, digits: &[u8]) -> Result<(), String> {
+        if digits.is_empty() {
+            return Ok(());
+        }
+        let into = (offset % DIGIT_BLOCK as u64) as usize;
+        let first = offset - into as u64;
+        let mut st = self.state()?;
+        st.dirty = true;
+        let part = st.parts.entry(first).or_insert_with(|| PartBlock {
+            block: vec![DigitBlock([0; DIGIT_BLOCK])],
+            come: vec![false; DIGIT_BLOCK],
+        });
+        part.block[0].0[into..(into + digits.len())].copy_from_slice(digits);
+        part.come[into..(into + digits.len())].fill(true);
+        let whole =
+            |st: &DigitState| st.parts.get(&first).is_some_and(|part| !part.come.contains(&false));
+        if !whole(&st) {
+            return Ok(());
+        }
+        // The block stays where it is until there is room for it: some of its digits may be
+        // written again meanwhile, and whoever comes first then takes it from there.
+        drop(st);
+        let mut st = self.make_way(&(first..(first + DIGIT_BLOCK as u64)))?;
+        if whole(&st)
+            && let Some(part) = st.parts.remove(&first)
+        {
+            st.held += DIGIT_BLOCK;
+            st.queue.insert(first, Waiting { bytes: DIGIT_BLOCK, blocks: part.block });
+            self.work.notify_one();
         }
         Ok(())
     }
 
-    /// Has the kernel bring a range of the file to the disk, and waits for it if `wait` is set.
-    /// Where the file or the kernel does not know the request, there is nothing to wait for.
+    /// What the writer does until the file is closed.
+    fn write_what_comes(&self) {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.failed.is_some() {
+                st.queue.clear();
+                st.flush = false;
+                self.done.notify_all();
+            }
+            let result = if let Some(batch) = st.next_batch() {
+                let part = st.under_way.clone();
+                drop(st);
+                let result = self.put(&part, &batch);
+                drop(batch);
+                st = self.state.lock().unwrap();
+                st.held -= (part.end - part.start) as usize;
+                st.under_way = 0..0;
+                result
+            } else if st.flush {
+                let parts = std::mem::take(&mut st.parts);
+                drop(st);
+                let result = self.finish(parts);
+                st = self.state.lock().unwrap();
+                st.flush = false;
+                result
+            } else if st.closing {
+                return;
+            } else {
+                st = self.work.wait(st).unwrap();
+                continue;
+            };
+            if let Err(e) = result {
+                st.failed.get_or_insert(e);
+            }
+            st.finished += 1;
+            self.done.notify_all();
+        }
+    }
+
+    /// Brings a part of the file to the disk. Blocks that the file system does not take directly
+    /// go through the kernel's cache, and some it puts there without a word, as ext4 does those of
+    /// encrypted files. So the wait comes after every way: a job held to a memory limit pays for
+    /// the pages of that cache until they are written.
+    fn put(&self, part: &Range<u64>, batch: &[Vec<DigitBlock>]) -> Result<(), String> {
+        if let Some(direct) = &self.direct
+            && !write_together(direct, part.start, batch)
+        {
+            let mut at = part.start;
+            for blocks in batch {
+                self.write_cached(at, bytes_of(blocks))?;
+                at += bytes_of(blocks).len() as u64;
+            }
+        }
+        self.write_out(part, true)
+    }
+
+    fn write_cached(&self, offset: u64, digits: &[u8]) -> Result<(), String> {
+        let written = self.cached.write_all_at(digits, offset);
+        written.map_err(|e| format!("Output write failed: {e}"))
+    }
+
+    /// Has the kernel bring a part of the file from its cache to the disk, and waits for it if
+    /// `wait` is set. Where the file or the kernel does not know the request, there is nothing to
+    /// wait for.
     #[cfg(unix)]
-    fn write_out(&self, offset: u64, len: u64, wait: bool) -> Result<(), String> {
+    fn write_out(&self, part: &Range<u64>, wait: bool) -> Result<(), String> {
         let flags = if wait {
             SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER
         } else {
             SYNC_FILE_RANGE_WRITE
         };
-        let t0 = std::time::Instant::now();
-        while unsafe { sync_file_range(self.file.as_raw_fd(), offset as i64, len as i64, flags) } != 0 {
+        let (fd, at, len) = (self.cached.as_raw_fd(), part.start, part.end - part.start);
+        while unsafe { sync_file_range(fd, at as i64, len as i64, flags) } != 0 {
             use std::io::ErrorKind::{Interrupted, InvalidInput, NotSeekable, Unsupported};
             let e = std::io::Error::last_os_error();
             match e.kind() {
                 Interrupted => {}
-                InvalidInput | NotSeekable | Unsupported => return Ok(()),
+                InvalidInput | NotSeekable | Unsupported => break,
                 _ => return Err(format!("Output write failed: {e}")),
             }
-        }
-        if t0.elapsed().as_secs_f64() > OUTPUT_IO_TIMEOUT_SECS {
-            return Err(format!(
-                "Output write exceeded {OUTPUT_IO_TIMEOUT_SECS:.0}s timeout"
-            ));
         }
         Ok(())
     }
     #[cfg(not(unix))]
-    fn write_out(&self, _offset: u64, _len: u64, _wait: bool) -> Result<(), String> {
+    fn write_out(&self, _part: &Range<u64>, _wait: bool) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(unix)]
-    fn aio_op_with_timeout(&self, mut cb: IoCb, expected_res: i64) -> Result<bool, String> {
-        let ctx_guard = self.aio_ctx.lock().unwrap();
-        let ctx = *ctx_guard;
-        if ctx == 0 {
-            return Ok(false);
-        }
-        let mut ptr = &mut cb as *mut IoCb;
-        let rc = unsafe { syscall(SYS_IO_SUBMIT, ctx, 1i64, &mut ptr as *mut *mut IoCb) };
-        if rc != 1 {
-            return Ok(false);
-        }
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs_f64(OUTPUT_IO_TIMEOUT_SECS);
-        let mut ev = IoEvent::default();
-        loop {
-            let mut ts = remaining_timespec(deadline);
-            let got = unsafe {
-                syscall(
-                    SYS_IO_GETEVENTS,
-                    ctx,
-                    1i64,
-                    1i64,
-                    &mut ev as *mut IoEvent,
-                    &mut ts as *mut Timespec,
-                )
-            };
-            if got < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+    /// Writes what has come of the incomplete blocks, and brings the file to the disk. What is in
+    /// the kernel's cache goes in steps, so that a slow drive is not taken for one that does
+    /// nothing. A file system may keep an error for the descriptor it met, so both are asked.
+    fn finish(&self, parts: BTreeMap<u64, PartBlock>) -> Result<(), String> {
+        for (first, part) in &parts {
+            let mut at = 0;
+            for run in part.come.chunk_by(|a, b| a == b) {
+                let end = at + run.len();
+                if run[0] {
+                    self.write_cached(first + at as u64, &bytes_of(&part.block)[at..end])?;
                 }
-                return Err(format!("Output file AIO failed: {e}"));
+                at = end;
             }
-            if got == 0 {
-                let mut dummy = IoEvent::default();
-                let _ = unsafe { syscall(SYS_IO_CANCEL, ctx, &mut cb as *mut IoCb, &mut dummy) };
-                return Err(format!(
-                    "Output file operation timed out after {OUTPUT_IO_TIMEOUT_SECS:.0}s"
-                ));
-            }
-            if ev.res < 0 || (expected_res > 0 && ev.res != expected_res) {
-                return Err(format!("Output file AIO error (res={})", ev.res));
-            }
-            return Ok(true);
         }
+        if self.direct.is_none() {
+            let steps = || (0..self.full_size).step_by(DIGIT_BATCH_BYTES as usize);
+            for (at, wait) in steps().map(|at| (at, false)).chain(steps().map(|at| (at, true))) {
+                self.write_out(&(at..(at + DIGIT_BATCH_BYTES)), wait)?;
+                self.state.lock().unwrap().finished += 1;
+                self.done.notify_all();
+            }
+        }
+        for file in self.direct.iter().chain([&self.cached]) {
+            file.sync_all().map_err(|e| format!("Output sync failed: {e}"))?;
+        }
+        Ok(())
     }
 }
 
 impl LinuxDigitSink {
-    /// Hands `bytes` to the kernel.
-    fn put(&self, file_offset: u64, bytes: &[u8]) -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            let cb = IoCb {
-                aio_lio_opcode: IOCB_CMD_PWRITE,
-                aio_fildes: self.file.as_raw_fd() as u32,
-                aio_buf: bytes.as_ptr() as u64,
-                aio_nbytes: bytes.len() as u64,
-                aio_offset: file_offset as i64,
-                ..IoCb::default()
-            };
-            if self.aio_op_with_timeout(cb, bytes.len() as i64)? {
-                return Ok(());
-            }
-        }
-        let t0 = std::time::Instant::now();
-        self.file
-            .write_all_at(bytes, file_offset)
-            .map_err(|e| format!("Output write failed: {e}"))?;
-        if t0.elapsed().as_secs_f64() > OUTPUT_IO_TIMEOUT_SECS {
-            return Err(format!(
-                "Output write exceeded {OUTPUT_IO_TIMEOUT_SECS:.0}s timeout"
-            ));
-        }
-        Ok(())
+    fn new(
+        cached: File,
+        direct: Option<File>,
+        full_size: u64,
+        patience: u32,
+    ) -> Result<Self, String> {
+        let file = Arc::new(DigitFile {
+            cached,
+            direct,
+            full_size,
+            patience,
+            state: Mutex::default(),
+            work: Condvar::new(),
+            done: Condvar::new(),
+        });
+        let writer = Arc::clone(&file);
+        std::thread::Builder::new()
+            .name("supi-digits".to_string())
+            .spawn(move || writer.write_what_comes())
+            .map_err(|e| format!("Cannot start the writer of the output file: {e}"))?;
+        let sink = Self(file);
+        sink.hold_at_most(u64::MAX);
+        Ok(sink)
     }
 }
 
@@ -1433,56 +1629,107 @@ impl DigitSink for LinuxDigitSink {
         if bytes.is_empty() {
             return Ok(());
         }
-        let len = bytes.len() as u64;
-        if file_offset.saturating_add(len) > self.full_size {
+        let file = &*self.0;
+        if file_offset.saturating_add(bytes.len() as u64) > file.full_size {
             return Err("Write past preallocated size".to_string());
         }
-        if self.full_size <= self.room.load(Ordering::Relaxed) {
-            return self.put(file_offset, bytes);
+        if file.direct.is_none() {
+            return file.pass_through_cache(file_offset, bytes);
         }
-        self.make_room(len)?;
-        // The kernel starts on these digits now, so that there is little left to wait for when
-        // their turn comes.
-        let done = self
-            .put(file_offset, bytes)
-            .and_then(|()| self.write_out(file_offset, len, false));
-        let mut u = self.unwritten.lock().unwrap();
-        if done.is_ok() {
-            u.ranges.push_back((file_offset, len));
-        } else {
-            u.bytes -= len;
+        let to_block = (file_offset.next_multiple_of(DIGIT_BLOCK as u64) - file_offset) as usize;
+        let (head, rest) = bytes.split_at(to_block.min(bytes.len()));
+        let (blocks, tail) = rest.as_chunks::<DIGIT_BLOCK>();
+        file.keep(file_offset, head)?;
+        let mut at = file_offset + head.len() as u64;
+        let most = file.state()?.room / 4 / DIGIT_BLOCK;
+        for chunk in blocks.chunks(most) {
+            file.pass_on(at, chunk)?;
+            at += size_of_val(chunk) as u64;
         }
-        self.written.notify_all();
-        done
+        file.keep(at, tail)
     }
-    /// The digits on their way to the file are the kernel's pages here, which a job with a
-    /// memory limit pays for like its own.
+
+    /// The memory is for the digits on their way, in buffers or in the kernel's cache. Half of the
+    /// one for buffers is left to blocks that are incomplete or are not taken directly.
     fn hold_at_most(&self, bytes: u64) {
-        self.room.store(bytes, Ordering::Relaxed);
+        const LEAST: u64 = 256 * 1024;
+        let share = if self.0.direct.is_some() { bytes / 2 } else { bytes };
+        self.0.state.lock().unwrap().room = share.max(LEAST) as usize;
     }
+
     fn flush(&self) -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            let cb = IoCb {
-                aio_lio_opcode: IOCB_CMD_FSYNC,
-                aio_fildes: self.file.as_raw_fd() as u32,
-                ..IoCb::default()
-            };
-            if self.aio_op_with_timeout(cb, 0)? {
-                return Ok(());
-            }
+        let mut st = self.0.state()?;
+        while st.held > 0 {
+            st = self.0.wait(st)?;
         }
-        let t0 = std::time::Instant::now();
-        self.file
-            .sync_all()
-            .map_err(|e| format!("Output sync failed: {e}"))?;
-        if t0.elapsed().as_secs_f64() > OUTPUT_IO_TIMEOUT_SECS {
-            return Err(format!(
-                "Output flush exceeded {OUTPUT_IO_TIMEOUT_SECS:.0}s timeout"
-            ));
+        if std::mem::take(&mut st.dirty) {
+            st.flush = true;
+            self.0.work.notify_one();
+        }
+        while st.flush {
+            st = self.0.wait(st)?;
         }
         Ok(())
     }
+}
+
+impl Drop for LinuxDigitSink {
+    fn drop(&mut self) {
+        // (A run that ended well has flushed its file already.)
+        let _ = self.flush();
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closing = true;
+        self.0.work.notify_one();
+        // After an error the writer gets the time to end what it is at: that must not reach the
+        // file when another run has taken it up.
+        let limit = Duration::from_secs(self.0.patience.into());
+        let busy = |st: &mut DigitState| st.flush || !st.under_way.is_empty();
+        let _ = self.0.done.wait_timeout_while(st, limit, busy);
+    }
+}
+
+/// Writes buffers that follow one another in the file with one direct transfer, and reports
+/// whether all of them arrived.
+#[cfg(unix)]
+fn write_together(direct: &File, offset: u64, batch: &[Vec<DigitBlock>]) -> bool {
+    let slices: Vec<_> = batch.iter().map(|b| std::io::IoSlice::new(bytes_of(b))).collect();
+    let bytes: usize = slices.iter().map(|s| s.len()).sum();
+    let (fd, count) = (direct.as_raw_fd(), slices.len() as i32);
+    unsafe { pwritev(fd, slices.as_ptr(), count, offset as i64) == bytes as isize }
+}
+#[cfg(not(unix))]
+fn write_together(_direct: &File, _offset: u64, _batch: &[Vec<DigitBlock>]) -> bool {
+    false
+}
+
+/// The sink of a file that has its full size.
+fn digit_sink(file: File, full_size: u64) -> Result<Box<dyn DigitSink>, String> {
+    let direct = open_for_direct_writes(&file);
+    Ok(Box::new(LinuxDigitSink::new(file, direct, full_size, OUTPUT_IO_TIMEOUT_SECS)?))
+}
+
+/// The file behind `file` once more, for direct transfers, or `None` where they do not pay. They
+/// do on XFS, on ext4, and on the Windows drives of WSL. Elsewhere they may go through the cache
+/// all the same (tmpfs, btrfs), wait for the drive of a server (NFS), or write zeros first (FAT).
+#[cfg(unix)]
+fn open_for_direct_writes(file: &File) -> Option<File> {
+    const XFS: i64 = 0x5846_5342;
+    const EXT4: i64 = 0xEF53;
+    const PLAN9: i64 = 0x0102_1997;
+    let mut st = LinuxStatFs::default();
+    let known = unsafe { fstatfs(file.as_raw_fd(), &mut st) } == 0;
+    if !known || !matches!(st.f_type, XFS | EXT4 | PLAN9) {
+        return None;
+    }
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(O_DIRECT_FLAG)
+        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .ok()
+}
+#[cfg(not(unix))]
+fn open_for_direct_writes(_file: &File) -> Option<File> {
+    None
 }
 
 pub struct LinuxOutputSinkFactory {
@@ -1506,7 +1753,7 @@ impl OutputSinkFactory for LinuxOutputSinkFactory {
             .map_err(|e| format!("Cannot create '{}': {e}", self.path.display()))?;
         f.set_len(full_size_bytes)
             .map_err(|e| format!("Cannot preallocate '{}' to {full_size_bytes} B: {e}", self.path.display()))?;
-        Ok(Box::new(LinuxDigitSink::new(f, full_size_bytes)))
+        digit_sink(f, full_size_bytes)
     }
     fn open_existing_exact(&self, expected_bytes: u64) -> Result<Box<dyn DigitSink>, String> {
         let f = OpenOptions::new()
@@ -1518,7 +1765,7 @@ impl OutputSinkFactory for LinuxOutputSinkFactory {
         if sz != expected_bytes {
             return Err(format!("Output '{}' size {sz} != {expected_bytes}", self.path.display()));
         }
-        Ok(Box::new(LinuxDigitSink::new(f, expected_bytes)))
+        digit_sink(f, expected_bytes)
     }
     #[cfg(unix)]
     fn shares_volume_with_any_member(&self, member_ids: &[&str]) -> Option<bool> {
@@ -1652,19 +1899,44 @@ mod tests {
         run.join().unwrap();
     }
 
-    /// Threads that write chunks of a digit file in any order leave no more unwritten than the
-    /// sink's room, a chunk larger than the room goes alone, and every digit arrives.
+    /// A path beside the tests' program: the folder for temporary files may be in memory.
+    fn path_on_a_drive(name: &str) -> PathBuf {
+        let program = std::env::current_exe().unwrap();
+        program.with_file_name(format!("supi_{name}_{}.txt", std::process::id()))
+    }
+
+    /// Bytes of a file that wait in the kernel's cache for the disk, where the kernel tells them
+    /// (`cachestat`, from Linux 6.5 on).
+    fn unwritten(file: &File) -> u64 {
+        let (whole_file, mut pages) = ([0u64; 2], [0u64; 5]);
+        unsafe { syscall(451, file.as_raw_fd(), whole_file.as_ptr(), pages.as_mut_ptr(), 0) };
+        let [_, dirty, under_way, ..] = pages;
+        (dirty + under_way) * 4096
+    }
+
+    /// Every digit reaches its place in the file, whatever the chunks, their order and the memory
+    /// for them: directly, through the kernel's cache, and where the file system refuses what it
+    /// was to take directly or caches it all the same. Digits that are written again stand, a
+    /// flush brings all that was written so far, closing the file does so too, and a file that is
+    /// opened again keeps what is not written over.
     #[test]
-    fn digit_file_leaves_no_more_unwritten_than_its_room() {
-        const CHUNK: usize = 48 * 1024 - 19;
-        const CHUNKS: usize = 160;
-        const LAST: usize = 400 * 1024;
-        const ROOM: u64 = 256 * 1024;
-        let full = 2 + CHUNKS * CHUNK + LAST;
-        let digit = |i: usize| b'0' + ((i * 7 + i / 1013) % 10) as u8;
-        let want: Vec<u8> = (0..full).map(digit).collect();
-        let path = std::env::temp_dir().join(format!("supi_digit_room_{}.txt", std::process::id()));
-        for room in [None, Some(ROOM)] {
+    fn digits_reach_their_places_in_any_order_and_by_any_way() {
+        const FULL: usize = 3 * 1024 * 1024 + 1234;
+        let path = path_on_a_drive("digits");
+        for (way, memory, size) in [
+            ("directly", u64::MAX, 311_296),
+            ("directly", 2 << 20, 48 * 1024 - 19),
+            ("directly", 0, 1000),
+            ("by the cache", u64::MAX, 48 * 1024 - 19),
+            ("by the cache", 1 << 20, 48 * 1024 - 19),
+            ("by the cache", 0, 311_296),
+            ("by the cache", 0, 5000),
+            ("refused", 0, 48 * 1024 - 19),
+            ("cached all the same", 1 << 20, 48 * 1024 - 19),
+        ] {
+            let case = format!("{way}, {memory} B of memory, chunks of {size} B");
+            let mut want: Vec<u8> =
+                (0..FULL).map(|i| b'0' + ((i * 7 + i / 1013) % 10) as u8).collect();
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1672,45 +1944,183 @@ mod tests {
                 .truncate(true)
                 .open(&path)
                 .unwrap();
-            file.set_len(full as u64).unwrap();
-            let sink = LinuxDigitSink::new(file, full as u64);
-            if let Some(bytes) = room {
-                sink.hold_at_most(bytes);
+            file.set_len(FULL as u64).unwrap();
+            let direct = match way {
+                "directly" => open_for_direct_writes(&file),
+                "refused" => Some(File::open(&path).unwrap()),
+                "cached all the same" => Some(OpenOptions::new().write(true).open(&path).unwrap()),
+                _ => None,
+            };
+            // (what the drive takes in one piece it takes from several buffers, too)
+            if way == "directly"
+                && let Some(direct) = &direct
+            {
+                let blocks = vec![DigitBlock([b'0'; DIGIT_BLOCK]); 2];
+                let taken = direct.write_all_at(bytes_of(&blocks), 0).is_ok();
+                assert_eq!(write_together(direct, 0, &[blocks.clone(), blocks]), taken, "{case}");
             }
-            sink.write_at(0, &want[..2]).unwrap();
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..8 {
-                    s.spawn(|| {
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= CHUNKS {
-                                break;
+            let sink =
+                LinuxDigitSink::new(file, direct, FULL as u64, OUTPUT_IO_TIMEOUT_SECS).unwrap();
+            sink.hold_at_most(memory);
+            let room = sink.0.state.lock().unwrap().room;
+            assert!(room as u64 <= memory.max(256 * 1024), "{case}: {room} B");
+
+            // The chunks follow two bytes of their own, and are written in another order.
+            let chunks = (FULL - 2).div_ceil(size);
+            assert_ne!(chunks % 37, 0);
+            let part_of = |i: usize| {
+                let at = 2 + (i * 37 % chunks) * size;
+                at..(at + size).min(FULL)
+            };
+            let write = |some: Range<usize>| {
+                let next = AtomicUsize::new(some.start);
+                std::thread::scope(|s| {
+                    for _ in 0..8 {
+                        s.spawn(|| {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= some.end {
+                                    break;
+                                }
+                                let part = part_of(i);
+                                let at = part.start as u64;
+                                if i % 5 == 0 {
+                                    sink.write_at(at, &vec![b'x'; part.len()]).unwrap();
+                                }
+                                sink.write_at(at, &want[part]).unwrap();
+                                let held = sink.0.state.lock().unwrap().held;
+                                assert!(held <= room.max(size), "{case}: {held} B held");
                             }
-                            // (in an order that is not the file's)
-                            let at = 2 + (i * 37 % CHUNKS) * CHUNK;
-                            sink.write_at(at as u64, &want[at..(at + CHUNK)]).unwrap();
-                        }
-                    });
+                        });
+                    }
+                });
+            };
+            let dirty = || sink.0.state.lock().unwrap().dirty;
+            sink.write_at(5000, &[]).unwrap();
+            assert!(!dirty(), "{case}: nothing is written");
+            write(0..(chunks / 2));
+            assert!(dirty(), "{case}: digits are written");
+            if way == "by the cache" {
+                let waited = sink.0.state.lock().unwrap().finished > 0;
+                assert_eq!(waited, room < FULL, "{case}: more than there is room for waits");
+            } else if way == "cached all the same" {
+                while sink.0.state.lock().unwrap().held > 0 {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
-            });
-            let most = sink.unwritten.lock().unwrap().most;
-            match room {
-                Some(bytes) => assert!(
-                    most <= bytes && most >= bytes / 2,
-                    "{most} B unwritten at once, room for {bytes} B"
-                ),
-                None => assert_eq!(most, 0, "a file that fits its room waits for nothing"),
+                assert_eq!(unwritten(&sink.0.cached), 0, "{case}: what is done is on the disk");
             }
-            sink.write_at((full - LAST) as u64, &want[(full - LAST)..]).unwrap();
-            if room.is_some() {
-                assert_eq!(sink.unwritten.lock().unwrap().bytes, LAST as u64, "alone");
-            }
-            assert!(sink.write_at(full as u64 - 1, b"00").is_err(), "past the end");
             sink.flush().unwrap();
+            assert!(!dirty(), "{case}: digits are flushed");
+            let so_far = std::fs::read(&path).unwrap();
+            for part in (0..(chunks / 2)).map(part_of) {
+                assert!(so_far[part.clone()] == want[part.clone()], "{case}: {part:?} flushed");
+            }
+            write((chunks / 2)..chunks);
+            sink.write_at(0, &want[..2]).unwrap();
+            assert!(sink.write_at(FULL as u64 - 1, b"00").is_err(), "{case}: past the end");
             drop(sink);
-            assert!(std::fs::read(&path).unwrap() == want, "digits in the file (room {room:?})");
+            assert!(std::fs::read(&path).unwrap() == want, "{case}: the digits");
+
+            let factory = LinuxOutputSinkFactory::new(&path);
+            assert!(factory.open_existing_exact(FULL as u64 - 1).is_err(), "{case}: the size");
+            let again = factory.open_existing_exact(FULL as u64).unwrap();
+            // (a digit whose block does not come to its end before other digits take its place)
+            again.write_at(20_000, b"x").unwrap();
+            for part in [5000..5001, 9000..70_001, (FULL - 5000)..FULL] {
+                want[part.clone()].fill(b'y');
+                again.write_at(part.start as u64, &want[part]).unwrap();
+            }
+            again.flush().unwrap();
+            assert!(std::fs::read(&path).unwrap() == want, "{case}: opened again");
         }
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Two chunks share a block. The digits of one come, those of the other complete it and wait
+    /// for room, and the first ones are written again meanwhile: these stand. When the block has
+    /// been taken and begun anew while they wait, it stays where it is until it is complete.
+    #[test]
+    fn digits_written_again_stand_in_a_block_that_waits() {
+        const FULL: usize = 2 * DIGIT_BLOCK;
+        let path = path_on_a_drive("shared_block");
+        for begun_anew in [false, true] {
+            std::fs::write(&path, vec![b'0'; FULL]).unwrap();
+            let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            // (whole blocks go to a file that refuses them, and then through the cache)
+            let refusing = File::open(&path).unwrap();
+            let sink = LinuxDigitSink::new(file, Some(refusing), FULL as u64, 30).unwrap();
+            let state = || sink.0.state.lock().unwrap();
+            sink.write_at(0, &[b'3'; DIGIT_BLOCK]).unwrap();
+            assert!(state().dirty);
+            sink.flush().unwrap();
+            assert!(!state().dirty);
+
+            // (as many bytes as may be held, which leaves no room until they are gone)
+            sink.hold_at_most(0);
+            let room = state().room;
+            state().held = room;
+            sink.write_at(5000, &[b'x'; FULL - 5000]).unwrap();
+            std::thread::scope(|s| {
+                for digits in [(4096, [b'1'; 904].as_slice()), (5000, &[b'2'; FULL - 5000])] {
+                    let sink = &sink;
+                    s.spawn(move || sink.write_at(digits.0, digits.1).unwrap());
+                    let first = digits.0 as usize - DIGIT_BLOCK;
+                    while state().parts[&4096].block[0].0[first] != digits.1[0] {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let mut st = state();
+                if begun_anew {
+                    st.parts.get_mut(&4096).unwrap().come[..904].fill(false);
+                }
+                st.held -= room;
+                st.finished += 1;
+                sink.0.done.notify_all();
+            });
+            sink.flush().unwrap();
+            let first = if begun_anew { b'0' } else { b'1' };
+            let want = [vec![b'3'; 4096], vec![first; 904], vec![b'2'; FULL - 5000]].concat();
+            assert!(std::fs::read(&path).unwrap() == want, "begun anew: {begun_anew}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A digit file whose drive fails, or gets nothing done in its time, says so to everyone who
+    /// uses it from then on, and can be closed.
+    #[test]
+    fn a_digit_file_reports_a_drive_that_fails_or_does_not_answer() {
+        const FULL: usize = 64 * 1024;
+        let path = path_on_a_drive("failing_digits");
+        std::fs::write(&path, vec![b'0'; FULL]).unwrap();
+        // (opened for reading, a file refuses every write)
+        let refusing = || File::open(&path).unwrap();
+        let taking = OpenOptions::new().write(true).open(&path).unwrap();
+        // (a pipe takes no blocks and no sync: an error that only direct transfers meet)
+        let (_, pipe) = std::io::pipe().unwrap();
+        let pipe = File::from(std::os::fd::OwnedFd::from(pipe));
+        for (cached, direct, error) in [
+            (refusing(), None, "Output write failed"),
+            (refusing(), Some(refusing()), "Output write failed"),
+            (taking, Some(pipe), "Output sync failed"),
+        ] {
+            let sink = LinuxDigitSink::new(cached, direct, FULL as u64, 30).unwrap();
+            let done = sink.write_at(100, &[b'1'; FULL / 2]).and_then(|()| sink.flush());
+            let e = done.unwrap_err();
+            assert!(e.contains(error), "{e}");
+            assert_eq!(sink.flush(), Err(e.clone()));
+            assert_eq!(sink.write_at(0, b"1"), Err(e));
+        }
+        // (blocks that the writer never gets, and a MiB that it is at for longer than it may)
+        for (under_way, seconds) in [(0..0, 1), (0..(1 << 20), 2)] {
+            let sink = LinuxDigitSink::new(refusing(), None, FULL as u64, 1).unwrap();
+            let mut st = sink.0.state.lock().unwrap();
+            (st.held, st.under_way) = (DIGIT_BLOCK, under_way);
+            drop(st);
+            let e = sink.flush().unwrap_err();
+            assert!(e.contains(&format!("timed out after {seconds}s")), "{e}");
+            assert_eq!(sink.write_at(0, b"1"), Err(e));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

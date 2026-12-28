@@ -3546,7 +3546,7 @@ impl<'r> ShiftedReader<'r> {
 }
 
 /// Copy `src` to `dst`, shared among the workers where it is long.
-fn copy_par(sched: &Scheduler, dst: &mut [u64], src: &[u64], par_workers: usize) {
+pub(crate) fn copy_par(sched: &Scheduler, dst: &mut [u64], src: &[u64], par_workers: usize) {
     const PART: usize = 16_384;
     let dst_addr = dst.as_mut_ptr() as usize;
     sched.par_for_leaf_max(src.len().div_ceil(PART), 1, par_workers, |i| {

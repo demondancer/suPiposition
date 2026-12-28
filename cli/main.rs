@@ -20,7 +20,23 @@ use engine::{
     CheckpointStageKind, EngineConfig, StopCondition, least_memory_for_run, plan_only, run,
 };
 
-#[optimize(size)]
+/// Prints a report line. One that cannot be written (a closed pipe, a full disk under the log) is
+/// lost, where the standard macro would end the run; the exit code still tells how it ended.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// The same for the reports of errors.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 fn strip_english_suffix(s: &str) -> (&str, Option<u32>) {
     let Some(last) = s.bytes().last() else {
         return (s, None);
@@ -35,7 +51,6 @@ fn strip_english_suffix(s: &str) -> (&str, Option<u32>) {
     (&s[..s.len() - 1], Some(exp))
 }
 
-#[optimize(size)]
 fn parse_int_digits(int_part: &str, allow_commas: bool, orig: &str) -> Result<String, String> {
     if int_part.is_empty() {
         return Err(format!("Invalid number '{orig}'"));
@@ -64,7 +79,6 @@ fn parse_int_digits(int_part: &str, allow_commas: bool, orig: &str) -> Result<St
     Ok(out)
 }
 
-#[optimize(size)]
 fn parse_mantissa_parts<'a>(
     mant: &'a str,
     allow_commas: bool,
@@ -82,7 +96,6 @@ fn parse_mantissa_parts<'a>(
     }
 }
 
-#[optimize(size)]
 fn parse_count_u64(s: &str) -> Result<u64, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -133,9 +146,11 @@ fn parse_count_u64(s: &str) -> Result<u64, String> {
     u64::try_from(val).map_err(|_| format!("Overflow in '{s}'"))
 }
 
-#[optimize(size)]
 fn parse_ssd_arg(arg: &str) -> Result<(PathBuf, Option<u64>), String> {
-    if let Some((p, sz)) = arg.rsplit_once('@') {
+    // The last `@` comes before a size, unless a directory's name holds it.
+    if let Some((p, sz)) = arg.rsplit_once('@')
+        && !sz.contains(['/', '\\'])
+    {
         let bytes = parse_count_u64(sz)?;
         Ok((PathBuf::from(p), Some(bytes)))
     } else {
@@ -143,7 +158,6 @@ fn parse_ssd_arg(arg: &str) -> Result<(PathBuf, Option<u64>), String> {
     }
 }
 
-#[optimize(size)]
 fn parse_synthetic_profile(spec: &str) -> Result<Profile, String> {
     let parts: Vec<&str> = spec.split(',').collect();
     if parts.len() < 6 {
@@ -185,7 +199,6 @@ fn parse_synthetic_profile(spec: &str) -> Result<Profile, String> {
     }
 }
 
-#[optimize(size)]
 fn parse_rate_f64(s: &str) -> Result<f64, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -231,7 +244,6 @@ fn parse_rate_f64(s: &str) -> Result<f64, String> {
     Ok(out)
 }
 
-#[optimize(size)]
 fn parse_supplied_calibration(spec: &str) -> Result<Calibration, String> {
     let parts: Vec<&str> = spec.split(',').collect();
     if parts.len() < 2 {
@@ -284,7 +296,6 @@ fn parse_supplied_calibration(spec: &str) -> Result<Calibration, String> {
     Ok(cal)
 }
 
-#[optimize(size)]
 fn print_usage() {
     eprintln!(
         "Usage: suPiposition <digits> [options]\n\
@@ -415,7 +426,7 @@ fn main() -> ExitCode {
                     eprintln!("Error: missing value for -checkpoint_mult");
                     return ExitCode::from(2);
                 };
-                let Ok(mult) = v.parse::<f64>() else {
+                let Some(mult) = v.parse::<f64>().ok().filter(|m| !m.is_nan()) else {
                     eprintln!("Error: invalid float for -checkpoint_mult");
                     return ExitCode::from(2);
                 };
@@ -774,7 +785,24 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_count_u64, parse_rate_f64, parse_supplied_calibration, parse_synthetic_profile};
+    use super::{
+        parse_count_u64, parse_rate_f64, parse_ssd_arg, parse_supplied_calibration,
+        parse_synthetic_profile,
+    };
+
+    #[test]
+    fn a_store_path_may_hold_an_at_sign() {
+        for (arg, path, size) in [
+            ("s0.bin", "s0.bin", None),
+            ("s0.bin@8M", "s0.bin", Some(8_000_000)),
+            ("/home/a@b/s0.bin", "/home/a@b/s0.bin", None),
+            ("/home/a@b/s0.bin@8M", "/home/a@b/s0.bin", Some(8_000_000)),
+            (r"\\srv\a@b\s0.bin", r"\\srv\a@b\s0.bin", None),
+        ] {
+            assert_eq!(parse_ssd_arg(arg).unwrap(), (path.into(), size));
+        }
+        assert!(parse_ssd_arg("s0.bin@b").is_err());
+    }
 
     #[test]
     fn a_described_machine_may_have_several_last_level_caches() {

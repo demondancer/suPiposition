@@ -19,6 +19,7 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -461,7 +462,6 @@ struct VkDebugUtilsMessengerCreateInfoEXT {
     p_user_data: *mut c_void,
 }
 
-#[optimize(size)]
 unsafe extern "system" fn vk_debug_utils_callback(
     message_severity: VkFlags,
     message_types: VkFlags,
@@ -477,11 +477,13 @@ unsafe extern "system" fn vk_debug_utils_callback(
             let msg_ptr = unsafe { (*p_callback_data).p_message };
             if !msg_ptr.is_null() {
                 let msg = unsafe { CStr::from_ptr(msg_ptr) }.display();
-                if is_validation {
-                    eprintln!("[Vulkan validation error] {msg}");
+                // A message that cannot be written is lost; the run goes on without it.
+                let mut err = std::io::stderr();
+                let _ = if is_validation {
+                    writeln!(err, "[Vulkan validation error] {msg}")
                 } else {
-                    eprintln!("[Vulkan loader/general error (types={message_types:#x})] {msg}");
-                }
+                    writeln!(err, "[Vulkan loader/general error (types={message_types:#x})] {msg}")
+                };
             }
         }
     }

@@ -13,6 +13,7 @@
 //!   transforms total).
 
 use std::alloc::Allocator;
+use std::mem::MaybeUninit;
 
 use crate::check::{
     DualCheck, compute_limbs_w0, compute_limbs_w0_par, whole_value_w0,
@@ -20,8 +21,8 @@ use crate::check::{
 };
 use crate::limb::{
     BigNum, LimbVec, add_bignum_par, add_limbs_par, cmp_limbs, empty_limb_vec, mul_bignum_u64_par,
-    mul_limbs_u64_par, shl_limbs, shl_limbs_par, shr_limbs, shr_limbs_par, slice_to_limb_vec,
-    sub_limbs, sub_limbs_par, take_limb_vec, trim_limbs,
+    mul_limbs_u64_par, shl_limbs, shl_limbs_par, shr_limbs, shr_limbs_par, shr_window,
+    slice_to_limb_vec, sub_limbs, sub_limbs_par, take_limb_vec, trim_limbs,
 };
 use crate::mul::{CachedTransform, MulCtx, MulError, MulMethod};
 use crate::ntt::{NttCachedFwd, NttOperand, ntt_combine_and_inverse};
@@ -3276,25 +3277,16 @@ pub fn run_finish<'a>(
                                 } else {
                                     (&q_root.limbs[(cut_cq_limbs - 1)..], y_shift_bits + 64)
                                 };
-                            let mut cz_buf = crate::limb::take_limb_buf_uninit(z_prev_slice.len() + 1);
-                            cz_buf.extend_from_slice(z_prev_slice);
-                            let c_out = crate::mul::mul_1_in_place_par(
+                            let cz = mul_slice_u64_with_carry_par(
                                 ctx.kernels,
                                 ctx.sched,
-                                &mut cz_buf,
+                                max_w,
+                                z_prev_slice,
                                 FINISH_C_MUL,
                                 0,
-                                max_w,
                             );
-                            if c_out != 0 {
-                                cz_buf.push(c_out);
-                            }
-                            let cz_w0 = compute_limbs_w0_par(
-                                ctx.kernels,
-                                ctx.sched,
-                                &cz_buf,
-                                max_w,
-                            );
+                            let cz_w0 = cz.limbs_w0();
+                            let mut cz_buf = cz.into_limbs();
                             let y_method = plan.select_mul_method(
                                 (q_top_slice.len() as u64) * 64,
                                 (cz_buf.len() as u64) * 64,
@@ -4695,30 +4687,14 @@ fn shr_truncate_and_w0_par(
     }
     let ws = (shift_bits >> 6) as usize;
     let bs = (shift_bits & 63) as u32;
-    let src_len = src.len();
-    let mut out = crate::limb::take_limb_buf_uninit(out_frac_limbs);
+    // One limb more: the last step puts the integer part on top.
+    let mut out = crate::limb::take_limb_buf_uninit(out_frac_limbs + 1);
     let chunk = 16_384usize;
     let num_chunks = out_frac_limbs.div_ceil(chunk);
     if max_workers <= 1 || num_chunks <= 1 {
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr(), out_frac_limbs) };
-        let valid_end = out_frac_limbs.min(src_len.saturating_sub(ws));
-        if bs == 0 {
-            dst[..valid_end].copy_from_slice(&src[ws..ws + valid_end]);
-        } else if valid_end > 0 {
-            let pair_end = out_frac_limbs.min(src_len.saturating_sub(ws + 1));
-            for i in 0..pair_end {
-                dst[i] = src[ws + i + 1].funnel_shr(src[ws + i], bs);
-            }
-            if pair_end < valid_end {
-                dst[pair_end] = src[ws + pair_end] >> bs;
-            }
-        }
-        dst[valid_end..].fill(0);
+        let dst = &mut out.spare_capacity_mut()[..out_frac_limbs];
+        let w0 = compute_limbs_w0(kernels, shr_window(dst, src, ws, bs));
         unsafe { out.set_len(out_frac_limbs) };
-        let w0 = unsafe {
-            let mut tmp = [0u64; 3];
-            (kernels.active.check_n)(out.as_ptr(), out.len() as u64, &mut tmp, 0)
-        };
         trim_limbs(&mut out);
         return (out, int_part, w0);
     }
@@ -4727,30 +4703,11 @@ fn shr_truncate_and_w0_par(
     let w0_ptr = chunk_w0s.as_mut_ptr() as usize;
     sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
         let start = ci * chunk;
-        let end = (start + chunk).min(out_frac_limbs);
+        let len = chunk.min(out_frac_limbs - start);
         let dst = unsafe {
-            std::slice::from_raw_parts_mut((out_ptr as *mut u64).add(start), end - start)
+            std::slice::from_raw_parts_mut((out_ptr as *mut MaybeUninit<u64>).add(start), len)
         };
-        let valid_end = end.min(src_len.saturating_sub(ws));
-        if bs == 0 {
-            if valid_end > start {
-                dst[..valid_end - start].copy_from_slice(&src[ws + start..ws + valid_end]);
-            }
-        } else if valid_end > start {
-            let pair_end = end.min(src_len.saturating_sub(ws + 1));
-            for i in start..pair_end {
-                dst[i - start] = src[ws + i + 1].funnel_shr(src[ws + i], bs);
-            }
-            if pair_end < valid_end {
-                dst[pair_end - start] = src[ws + pair_end] >> bs;
-            }
-        }
-        let filled = valid_end.saturating_sub(start);
-        dst[filled..].fill(0);
-        let cw0 = unsafe {
-            let mut tmp = [0u64; 3];
-            (kernels.active.check_n)(dst.as_ptr(), (end - start) as u64, &mut tmp, 0)
-        };
+        let cw0 = compute_limbs_w0(kernels, shr_window(dst, src, ws + start, bs));
         unsafe { *(w0_ptr as *mut u64).add(ci) = cw0 };
     });
     unsafe { out.set_len(out_frac_limbs) };
@@ -4840,6 +4797,16 @@ fn sub_limbs_in_place_par<A: Allocator>(
     trim_limbs(a);
 }
 
+/// Moves `limbs` up by `up` bits (below 64) where they are; `below` is the limb under the first.
+fn shl_sublimb_in_place(limbs: &mut [u64], mut below: u64, up: u32) {
+    // The limb below is carried along: read back from the slice, it would keep the loop scalar.
+    for limb in limbs {
+        let held = *limb;
+        *limb = held.funnel_shl(below, up);
+        below = held;
+    }
+}
+
 fn shl_sublimb_in_place_par(
     limbs: &mut [u64],
     shift_bits: u64,
@@ -4855,10 +4822,7 @@ fn shl_sublimb_in_place_par(
     let num_chunks = n.div_ceil(chunk);
     if max_workers <= 1 || num_chunks <= 1 {
         debug_assert_eq!(limbs[n - 1] >> (64 - bs), 0);
-        for i in (1..n).rev() {
-            limbs[i] = limbs[i].funnel_shl(limbs[i - 1], bs);
-        }
-        limbs[0] <<= bs;
+        shl_sublimb_in_place(limbs, 0, bs);
         return;
     }
     let prev_words: Vec<u64> = (0..num_chunks)
@@ -4871,10 +4835,7 @@ fn shl_sublimb_in_place_par(
         let sl = unsafe {
             std::slice::from_raw_parts_mut((ptr as *mut u64).add(start), end - start)
         };
-        for i in (1..sl.len()).rev() {
-            sl[i] = sl[i].funnel_shl(sl[i - 1], bs);
-        }
-        sl[0] = sl[0].funnel_shl(prev_words[ci], bs);
+        shl_sublimb_in_place(sl, prev_words[ci], bs);
     });
 }
 
@@ -4958,18 +4919,16 @@ fn apply_shifted_signed_delta_below(
     sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
         let c_start = ci * CHUNK;
         let c_end = (c_start + CHUNK).min(low);
-        let mut blk = [0u64; 256];
+        let mut buf = [MaybeUninit::uninit(); 256];
         let mut cw0 = 0u64;
         let mut at = c_start;
         while at < c_end {
             let len = (c_end - at).min(256);
-            for (t, slot) in blk.iter_mut().enumerate().take(len) {
-                *slot = shr_at(at + t);
-            }
-            cw0 = add_block_w0_at(cw0, compute_limbs_w0(kernels, &blk[..len]), at - c_start);
+            let blk = shr_window(&mut buf[..len], prod, ws + at, bs);
+            cw0 = add_block_w0_at(cw0, compute_limbs_w0(kernels, blk), at - c_start);
             unsafe {
                 let out = (dst_ptr as *mut u64).add(at);
-                for (t, &v) in blk.iter().enumerate().take(len) {
+                for (t, &v) in blk.iter().enumerate() {
                     out.add(t).write(v ^ flip);
                 }
             }
@@ -5096,15 +5055,13 @@ fn apply_shifted_signed_delta_in_place_par<A: Allocator>(
         let num_chunks = n_d.div_ceil(chunk);
         let mut delta_w0 = 0u64;
         if max_workers <= 1 || num_chunks <= 1 {
-            let mut blk = [0u64; 256];
+            let mut buf = [MaybeUninit::uninit(); 256];
             let mut cy = 0u64;
             let mut s = 0usize;
             while s < n_d {
                 let len = (n_d - s).min(256);
-                for (t, slot) in blk.iter_mut().enumerate().take(len) {
-                    *slot = shr_at(s + t);
-                }
-                delta_w0 = add_block_w0(delta_w0, &blk[..len], s);
+                let blk = shr_window(&mut buf[..len], prod, ws + s, bs);
+                delta_w0 = add_block_w0(delta_w0, blk, s);
                 let mut c_blk = unsafe {
                     (kernels.active.add_n)(
                         base.as_mut_ptr().add(s),
@@ -5145,16 +5102,14 @@ fn apply_shifted_signed_delta_in_place_par<A: Allocator>(
             sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
                 let c_start = ci * chunk;
                 let c_end = (c_start + chunk).min(n_d);
-                let mut blk = [0u64; 256];
+                let mut buf = [MaybeUninit::uninit(); 256];
                 let mut cy = 0u64;
                 let mut cw0 = 0u64;
                 let mut s = c_start;
                 while s < c_end {
                     let len = (c_end - s).min(256);
-                    for (t, slot) in blk.iter_mut().enumerate().take(len) {
-                        *slot = shr_at(s + t);
-                    }
-                    cw0 = add_block_w0(cw0, &blk[..len], s - c_start);
+                    let blk = shr_window(&mut buf[..len], prod, ws + s, bs);
+                    cw0 = add_block_w0(cw0, blk, s - c_start);
                     let mut c_blk = unsafe {
                         (kernels.active.add_n)(
                             (base_ptr as *mut u64).add(s),
@@ -5245,15 +5200,13 @@ fn apply_shifted_signed_delta_in_place_par<A: Allocator>(
     let chunk = 16_384usize;
     let num_chunks = n_d.div_ceil(chunk);
     if max_workers <= 1 || num_chunks <= 1 {
-        let mut blk = [0u64; 256];
+        let mut buf = [MaybeUninit::uninit(); 256];
         let mut br = 0u64;
         let mut s = 0usize;
         while s < n_d {
             let len = (n_d - s).min(256);
-            for (t, slot) in blk.iter_mut().enumerate().take(len) {
-                *slot = shr_at(s + t);
-            }
-            delta_w0 = add_block_w0(delta_w0, &blk[..len], s);
+            let blk = shr_window(&mut buf[..len], prod, ws + s, bs);
+            delta_w0 = add_block_w0(delta_w0, blk, s);
             let mut b_blk = unsafe {
                 (kernels.active.sub_n)(
                     base.as_mut_ptr().add(s),
@@ -5292,16 +5245,14 @@ fn apply_shifted_signed_delta_in_place_par<A: Allocator>(
         sched.par_for_leaf_max(num_chunks, 1, max_workers, |ci| {
             let c_start = ci * chunk;
             let c_end = (c_start + chunk).min(n_d);
-            let mut blk = [0u64; 256];
+            let mut buf = [MaybeUninit::uninit(); 256];
             let mut br = 0u64;
             let mut cw0 = 0u64;
             let mut s = c_start;
             while s < c_end {
                 let len = (c_end - s).min(256);
-                for (t, slot) in blk.iter_mut().enumerate().take(len) {
-                    *slot = shr_at(s + t);
-                }
-                cw0 = add_block_w0(cw0, &blk[..len], s - c_start);
+                let blk = shr_window(&mut buf[..len], prod, ws + s, bs);
+                cw0 = add_block_w0(cw0, blk, s - c_start);
                 let mut b_blk = unsafe {
                     (kernels.active.sub_n)(
                         (base_ptr as *mut u64).add(s),
@@ -7986,6 +7937,62 @@ mod finish_pass_tests {
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
+        }
+    }
+
+    /// The cut of a product to its fraction: its limbs from a bit on, the 64 bits above them and
+    /// their check word, with one worker and with several, for a product that reaches above the
+    /// fraction, ends within it, or ends below its first bit.
+    #[test]
+    fn a_product_is_cut_to_its_fraction() {
+        let (kernels, sched, mut rng) = (Kernels::reference_only(), scheduler(), Rng(0x1357_9BDF));
+        for frac in [1usize, 300, 16_384, 16_385, 40_000] {
+            for (held, whole) in [(frac + 2, 3), (frac, 0), (frac / 2 + 1, 5), (1, 0), (2, 7)] {
+                let src: Vec<u64> = (0..held + whole).map(|_| rng.next()).collect();
+                for bits in [0u64, 1, 63] {
+                    // The last begins beyond the end of the product.
+                    for skip in [whole, src.len() - 1, src.len(), src.len() + 1, src.len() + 700] {
+                        let limb = |i: usize| -> u64 {
+                            let at = |i: usize| src.get(skip + i).copied().unwrap_or(0);
+                            (((at(i + 1) as u128) << 64 | at(i) as u128) >> bits) as u64
+                        };
+                        let mut want: Vec<u64> = (0..frac).map(limb).collect();
+                        let want_w0 = compute_limbs_w0(&kernels, &want);
+                        trim_limbs(&mut want);
+                        for workers in [1, 8] {
+                            let by = (skip as u64) * 64 + bits;
+                            let (got, above, w0) =
+                                shr_truncate_and_w0_par(&kernels, &src, by, frac, &sched, workers);
+                            let tag = format!("{frac} of {}, by {by}, {workers}", src.len());
+                            assert!(got[..] == want[..], "{tag} workers");
+                            assert_eq!((above, w0), (limb(frac), want_w0), "{tag} workers");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shift in place moves every limb up, with those of the chunks' ends, whatever the length.
+    #[test]
+    fn a_shift_in_place_moves_every_limb() {
+        let (sched, mut rng) = (scheduler(), Rng(0x2468_ACE1));
+        for n in [1usize, 2, 9, 16_383, 16_384, 16_385, 40_000] {
+            for bits in [0u64, 1, 40, 63] {
+                let mut v: Vec<u64> = (0..n).map(|_| rng.next()).collect();
+                // Nothing leaves the top.
+                *v.last_mut().unwrap() >>= bits;
+                let moved = |i: usize| -> u64 {
+                    let low = if i == 0 { 0 } else { v[i - 1] };
+                    (((v[i] as u128) << 64 | low as u128) << bits >> 64) as u64
+                };
+                let want: Vec<u64> = (0..n).map(moved).collect();
+                for workers in [1, 8] {
+                    let mut got = v.clone();
+                    shl_sublimb_in_place_par(&mut got, bits, &sched, workers);
+                    assert!(got == want, "{n} limbs up {bits}, {workers} workers");
+                }
+            }
         }
     }
 

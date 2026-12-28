@@ -6,7 +6,7 @@
 //   BMI1, BMI2, F16C, LZCNT, MOVBE) + ADX (ADCX, ADOX) + AVX-512 IFMA
 //   (VPMADD52LUQ/VPMADD52HUQ) + AVX-512 VBMI (VPERMB) +
 //   AVX-512 VBMI2 (VPSHLDQ/VPSHRDQ/VPSHRDVQ).
-//   Assembled by the LLVM 23.1.5 integrated assembler in Intel syntax.
+//   Assembled by the assembler of the Rust compiler in Intel syntax.
 //
 // Operating-system adaptation (SUPI_OS passed by kernels/build.rs):
 //   SUPI_OS == 0 : Linux   (SysV AMD64 ABI, ELF)

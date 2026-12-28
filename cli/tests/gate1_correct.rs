@@ -3,7 +3,7 @@
 //! kernels and known decimal expansions and hashes of pi.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use engine::EngineConfig;
 use engine::ntt::{CrtPlan, largest_primes_for_two_adic};
@@ -1006,6 +1006,57 @@ fn ntt_1d_and_cols_across_block_parities(bind: BindFn) {
     }
 }
 
+/// The outputs of the reference transforms lie in `[0, p)`, on which the kernels after them and
+/// every comparison with another kernel rely. These inputs bring a product of the last pass
+/// past `p`, where adding or taking off one `p` does not put the output right.
+#[test]
+fn gate1_reference_ntt_outputs_stay_canonical() {
+    let reference = KernelTable::reference();
+    let of_a_row = [
+        59_234_776_414_780u64, 949_201_951_151_278, 683_416_751_585_522, 1_071_555_367_042_838,
+        950_802_268_178_216, 1_020_981_606_796_001, 814_858_143_150_566, 1_119_601_117_106_013,
+        242_534_778_800_287, 466_007_091_205_982, 630_679_908_641_164, 1_045_197_236_069_711,
+        854_287_694_522_254, 283_627_121_549_267, 684_907_140_424_827, 740_613_694_912_549,
+    ];
+    let of_a_column = [
+        714_910_743_851_099u64, 767_534_293_038_813, 482_532_957_703_626, 265_098_204_628_479,
+        276_689_342_485_785, 1_068_726_110_268_495, 454_332_759_087_868, 1_063_529_428_018_883,
+        379_464_205_205_509, 621_755_316_614_897, 1_071_278_930_767_281, 1_003_186_211_124_932,
+        9_217_860_763_304, 487_817_080_722_588, 850_843_151_496_388, 1_052_192_886_161_101,
+    ];
+    for (p, input, column) in [
+        (1_124_907_769_397_249u64, of_a_row, false),
+        (1_124_753_150_574_593, of_a_column, true),
+    ] {
+        let (tw, _) = build_ntt_tables(p, 16, true);
+        let prime = NttPrime::new(p, 1);
+        let mut got = input.map(|x| x as f64);
+        unsafe {
+            if column {
+                let cfg = NttColsCfg::new(16, 1);
+                (reference.ntt_fwd_cols)(got.as_mut_ptr(), tw.as_ptr(), &cfg, &prime);
+            } else {
+                (reference.ntt_fwd)(got.as_mut_ptr(), tw.as_ptr(), 16, &prime);
+            }
+        }
+        // The same butterflies on whole numbers.
+        let modulus = u128::from(p);
+        let mut want = input.map(u128::from);
+        for blocks in [1usize, 2, 4, 8] {
+            let half = 8 / blocks;
+            for block in 0..blocks {
+                let w = tw[blocks + block] as u128;
+                for i in (2 * half * block)..(2 * half * block + half) {
+                    let (u, v) = (want[i], want[i + half] * w % modulus);
+                    want[i] = (u + v) % modulus;
+                    want[i + half] = (u + modulus - v) % modulus;
+                }
+            }
+        }
+        assert_eq!(got, want.map(|x| x as f64), "p = {p}, as a column: {column}");
+    }
+}
+
 #[test]
 fn gate1_fuzz_family3_ntt() {
     with_each_kernel_file(fuzz_family3_ntt);
@@ -1860,6 +1911,38 @@ fn gate1_binary_digits_at_two_million() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// A run outlives the reader of its reports: with nobody at the other end of its standard output,
+/// it still ends in order, its digits complete.
+#[test]
+fn gate1_a_run_outlives_the_reader_of_its_reports() {
+    let tmp_dir = std::env::temp_dir().join(format!("supi_gate1_pipe_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let path = tmp_dir.join("digits.txt");
+    let mut run = Command::new(env!("CARGO_BIN_EXE_suPiposition"))
+        .env("SUPI_CACHE_DIR", &tmp_dir)
+        .args(["100000", "-vram_off", "-output"])
+        .arg(&path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn suPiposition");
+    drop(run.stdout.take());
+    assert!(run.wait().unwrap().success());
+    let digits = std::fs::read(&path).unwrap();
+    assert_eq!(digits.len(), 100_002);
+    assert!(digits.ends_with(b"67420805655493624646"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // Nor does an unread report of an error change the exit code that tells of it.
+    let mut run = Command::new(env!("CARGO_BIN_EXE_suPiposition"))
+        .arg("-unknown")
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn suPiposition");
+    drop(run.stderr.take());
+    assert_eq!(run.wait().unwrap().code(), Some(2));
 }
 
 /// The shipped binary runs the kernels of one file. The same two million digits with each file,

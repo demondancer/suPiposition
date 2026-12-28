@@ -12,7 +12,7 @@
 //!   rates in bytes/sec or ops/sec; persisted static calibration check-worded modulo `2^61 - 1`.
 //! - Work & bytes moved: Startup micro-benchmarks measure non-temporal hints, per-core `ntt_fwd`
 //!   speeds, all 24 kernel throughputs, crossovers, and sieve ops (persisted and reused while
-//!   cores, threads, caches, build, and bound kernels are unchanged), plus startup DRAM bandwidth,
+//!   the key of `encode_static_cal_key` is unchanged), plus startup DRAM bandwidth,
 //!   sweep-step time + overlap alpha, and concurrent Store idle/batch/beside-sweep figures;
 //!   planning itself is pure deterministic DP in milliseconds.
 
@@ -187,6 +187,10 @@ fn encode_static_cal_key(profile: &Profile, build_id: u64, bound_mask: u32) -> V
     w.push(profile.cores);
     w.push(profile.threads);
     w.push(u64::from(profile.os_places_threads));
+    // The verdict on streaming stores holds where the memory has room to compare them in full, or
+    // where it has not (`measure_dynamic_startup`).
+    let shares = Shares::from_profile(profile);
+    w.push(u64::from(shares.total_ram / 2 >= shares.total_l3.saturating_mul(6)));
     w.push(profile.core_map.len() as u64);
     for ct in &profile.core_map {
         w.push(ct.core_id);
@@ -742,6 +746,7 @@ fn measure_dynamic_startup(
     sched: &Scheduler,
     store: Option<&mut Store>,
     known_nt: Option<(bool, f64)>,
+    rounds: usize,
 ) -> (bool, f64, f64, f64, f64, Vec<DeviceCalibration>) {
     let nw = sched.num_workers().max(1);
     let nt_cols = 4096usize;
@@ -751,9 +756,10 @@ fn measure_dynamic_startup(
     // whatever the size of the buffers. Comparing streaming against ordinary stores on disjoint
     // halves requires each half to outgrow the last-level cache (`3 * total_l3` per half, so
     // `6 * total_l3` total) so ordinary writes cannot hide inside L3 writeback; ordinary-store
-    // bandwidth runs keep `3 * total_l3` total.
+    // bandwidth runs keep `3 * total_l3` total. The comparison may take half of the memory.
     let streams = known_nt.is_some_and(|(nt_eff, _)| nt_eff);
     let l2_shares = (nw as u64).saturating_mul(shares.min_l2_share);
+    let room = shares.total_ram / if known_nt.is_none() { 2 } else { 8 };
     let target_total_bytes = if streams {
         l2_shares.saturating_mul(4)
     } else if known_nt.is_none() {
@@ -761,7 +767,7 @@ fn measure_dynamic_startup(
     } else {
         (shares.total_l3.saturating_mul(3)).max(l2_shares.saturating_mul(8))
     }
-    .min((shares.total_ram / 8).max(shares.min_l2_share.saturating_mul(4))) as usize;
+    .min(room.max(shares.min_l2_share.saturating_mul(4))) as usize;
     let half_rows = ((target_total_bytes / nw) / (nt_cols * 8) / 2).max(4);
     let nt_rows = half_rows * 2;
     // Keep each worker's gathered tile scratch inside half its L2 share regardless of core count
@@ -837,7 +843,9 @@ fn measure_dynamic_startup(
     // Measure `nt_effective` and all-worker DRAM `gather` + `scatter` bandwidth on disjoint
     // halves. When comparing streaming vs ordinary moves (`known_nt.is_none()`), each mode runs a
     // warmup pass before timed alternating passes so neither hits dirty lines left by the other;
-    // the winning mode's best time directly supplies `ram_bw_bps` without a duplicate pass.
+    // the winning mode's best time directly supplies `ram_bw_bps` without a duplicate pass. Other
+    // work on the machine only ever lengthens a pass: for a verdict that is kept for all later runs
+    // the modes take turns for several `rounds`, so that no one moment decides.
     let (nt_effective, nt_ratio, bw_elapsed) = if let Some((nt_eff, ratio)) = known_nt {
         let cfg_bw = if nt_eff { cfg_nt } else { cfg_ord };
         let bw_trials = if cfg!(debug_assertions) {
@@ -854,19 +862,16 @@ fn measure_dynamic_startup(
         }
         (nt_eff, ratio, best.max(1e-9))
     } else {
-        let nt_probe_trials = if cfg!(debug_assertions) { 1usize } else { 3usize };
-        let mut sec_nt = f64::INFINITY;
-        for trial in 0..nt_probe_trials {
-            let el = run_half_sweep(cfg_nt, trial % 2 == 1);
-            if nt_probe_trials == 1 || trial > 0 {
-                sec_nt = sec_nt.min(el);
-            }
-        }
-        let mut sec_ord = f64::INFINITY;
-        for trial in 0..nt_probe_trials {
-            let el = run_half_sweep(cfg_ord, trial % 2 == 1);
-            if nt_probe_trials == 1 || trial > 0 {
-                sec_ord = sec_ord.min(el);
+        let (rounds, trials) = if cfg!(debug_assertions) { (1usize, 1usize) } else { (rounds, 3) };
+        let (mut sec_nt, mut sec_ord) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..rounds {
+            for (sec, cfg) in [(&mut sec_nt, cfg_nt), (&mut sec_ord, cfg_ord)] {
+                for trial in 0..trials {
+                    let el = run_half_sweep(cfg, trial % 2 == 1);
+                    if trials == 1 || trial > 0 {
+                        *sec = sec.min(el);
+                    }
+                }
             }
         }
         let ratio = sec_ord / sec_nt;
@@ -1340,9 +1345,9 @@ impl Calibration {
     }
 
     /// Measure startup calibration figures on the live host (Section 10), reusing persisted static
-    /// kernel/core/crossover/NT figures when `(cores, threads, core_map, caches, build_id, bound_mask)`
-    /// match, while always measuring `ram_bw_bps`, `sweep_step_sec`, `overlap_alpha`, and `store`
-    /// figures (when `store` is present) at startup.
+    /// kernel/core/crossover/NT figures while the key they are kept under (`encode_static_cal_key`)
+    /// is unchanged, and always measuring `ram_bw_bps`, `sweep_step_sec`, `overlap_alpha`, and
+    /// `store` figures (when `store` is present) at startup.
     pub fn measure_with_cache(
         kernels: &Kernels,
         profile: &Profile,
@@ -1369,6 +1374,7 @@ impl Calibration {
                     sched,
                     store,
                     Some((sc.nt_effective, sc.nt_ratio)),
+                    1,
                 );
             sched.on_each_worker(|| {
                 crate::limb::clear_tls_scratch();
@@ -1398,9 +1404,11 @@ impl Calibration {
             };
         }
 
-        // 1. Dynamic startup probe + non-temporal store/prefetch effectiveness.
+        // 1. Dynamic startup probe + non-temporal store/prefetch effectiveness, whose verdict is
+        //    worth more than one round only where it is kept.
+        let rounds = if cache_path.is_some() { 3 } else { 1 };
         let (nt_effective, nt_ratio, ram_bw_bps, sweep_step_sec, overlap_alpha, dev_cals) =
-            measure_dynamic_startup(kernels, shares, sched, store, None);
+            measure_dynamic_startup(kernels, shares, sched, store, None, rounds);
 
         // 2. Concurrent per-worker `ntt_fwd` and `fft_fwd` throughput, recording each worker's
         //    individual `ntt_fwd` speed on its pinned core (`core_ntt_bf_per_sec`).
