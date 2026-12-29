@@ -23,7 +23,7 @@ use crate::unix_stand_in::FileExt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -406,6 +406,8 @@ impl ThreadPlacer for LinuxThreadPlacer {
 }
 
 static HUGETLB_FAIL_FLOOR: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PIN_REFUSED_STATE: AtomicBool = AtomicBool::new(false);
+static PIN_USED_STATE: AtomicBool = AtomicBool::new(false);
 
 pub struct LinuxRegionMapper;
 impl RegionMapper for LinuxRegionMapper {
@@ -551,11 +553,17 @@ impl RegionMapper for LinuxRegionMapper {
         let mut rep = MappingReport::default();
         // (pinning takes the pages at once, by this thread: the node is named first)
         prefer_node(ptr, len, numa_node);
-        unsafe {
-            if mlock(ptr, len) == 0 {
-                rep.pinned_used = true;
-            } else {
-                rep.pin_refused = true;
+        if PIN_REFUSED_STATE.load(Ordering::Relaxed) {
+            rep.pin_refused = true;
+        } else {
+            unsafe {
+                if mlock(ptr, len) == 0 {
+                    PIN_USED_STATE.store(true, Ordering::Relaxed);
+                    rep.pinned_used = true;
+                } else {
+                    PIN_REFUSED_STATE.store(true, Ordering::Relaxed);
+                    rep.pin_refused = true;
+                }
             }
         }
         Ok(rep)
@@ -595,7 +603,9 @@ impl RegionMapper for LinuxRegionMapper {
     unsafe fn decommit_range(&self, ptr: *mut u8, len: usize) {
         if !ptr.is_null() && len > 0 {
             unsafe {
-                let _ = munlock(ptr, len);
+                if PIN_USED_STATE.load(Ordering::Relaxed) {
+                    let _ = munlock(ptr, len);
+                }
                 let _ = madvise(ptr, len, MADV_DONTNEED);
             }
         }
@@ -1308,6 +1318,9 @@ struct DigitState {
     closing: bool,
     /// How many times the writer has done something.
     finished: u64,
+    /// Whole-block buffers kept for reuse so workers do not fault fresh pages on every chunk.
+    spare: Vec<Vec<DigitBlock>>,
+    spare_bytes: usize,
     /// The error that has stopped the writing.
     failed: Option<String>,
 }
@@ -1328,6 +1341,46 @@ struct PartBlock {
 type DigitGuard<'a> = MutexGuard<'a, DigitState>;
 
 impl DigitState {
+    /// Drops spare buffers until `held + spare_bytes <= room`, or all of them when `all` is set.
+    fn trim_spare(&mut self, all: bool) {
+        while let Some(v) = self.spare.last() {
+            if !all && self.held + self.spare_bytes <= self.room {
+                break;
+            }
+            self.spare_bytes -= v.capacity() * DIGIT_BLOCK;
+            self.spare.pop();
+        }
+    }
+
+    /// Takes a recycled buffer whose capacity fits `blocks` without holding more than twice what
+    /// is asked for.
+    fn take_spare(&mut self, blocks: usize) -> Option<Vec<DigitBlock>> {
+        let limit = blocks.saturating_mul(2);
+        let idx = self
+            .spare
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.capacity() >= blocks && v.capacity() <= limit)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i)?;
+        let mut v = self.spare.swap_remove(idx);
+        self.spare_bytes -= v.capacity() * DIGIT_BLOCK;
+        v.clear();
+        Some(v)
+    }
+
+    /// Keeps finished multi-block buffers for reuse while `held + spare_bytes <= room`.
+    fn keep_spare(&mut self, batch: Vec<Vec<DigitBlock>>) {
+        for mut v in batch {
+            let cap_bytes = v.capacity() * DIGIT_BLOCK;
+            if v.capacity() > 1 && self.held + self.spare_bytes + cap_bytes <= self.room {
+                v.clear();
+                self.spare_bytes += cap_bytes;
+                self.spare.push(v);
+            }
+        }
+    }
+
     /// Takes the first digits that wait, with those that follow them in the file.
     fn next_batch(&mut self) -> Option<Vec<Vec<DigitBlock>>> {
         let start = *self.queue.first_key_value()?.0;
@@ -1409,8 +1462,10 @@ impl DigitFile {
         st.held += size_of_val(blocks);
         st.dirty = true;
         st.parts.retain(|at, _| !part.contains(at));
+        let reused = st.take_spare(blocks.len());
+        st.trim_spare(false);
         drop(st);
-        let mut copy = Vec::<DigitBlock>::with_capacity(blocks.len());
+        let mut copy = reused.unwrap_or_else(|| Vec::<DigitBlock>::with_capacity(blocks.len()));
         // (The digits come from any address, so they are copied as bytes.)
         unsafe {
             let (from, to) = (blocks.as_ptr(), copy.as_mut_ptr().cast());
@@ -1437,6 +1492,7 @@ impl DigitFile {
             return Ok(());
         }
         st.held += bytes;
+        st.trim_spare(false);
         drop(st);
         let started = self.write_out(&part, false);
         let digits = Waiting { bytes, blocks: Vec::new() };
@@ -1474,6 +1530,7 @@ impl DigitFile {
             && let Some(part) = st.parts.remove(&first)
         {
             st.held += DIGIT_BLOCK;
+            st.trim_spare(false);
             st.queue.insert(first, Waiting { bytes: DIGIT_BLOCK, blocks: part.block });
             self.work.notify_one();
         }
@@ -1486,6 +1543,7 @@ impl DigitFile {
         loop {
             if st.failed.is_some() {
                 st.queue.clear();
+                st.trim_spare(true);
                 st.flush = false;
                 self.done.notify_all();
             }
@@ -1493,16 +1551,19 @@ impl DigitFile {
                 let part = st.under_way.clone();
                 drop(st);
                 let result = self.put(&part, &batch);
-                drop(batch);
                 st = self.state.lock().unwrap();
                 st.held -= (part.end - part.start) as usize;
                 st.under_way = 0..0;
+                if result.is_ok() {
+                    st.keep_spare(batch);
+                }
                 result
             } else if st.flush {
                 let parts = std::mem::take(&mut st.parts);
                 drop(st);
                 let result = self.finish(parts);
                 st = self.state.lock().unwrap();
+                st.trim_spare(true);
                 st.flush = false;
                 result
             } else if st.closing {
@@ -1654,7 +1715,9 @@ impl DigitSink for LinuxDigitSink {
     fn hold_at_most(&self, bytes: u64) {
         const LEAST: u64 = 256 * 1024;
         let share = if self.0.direct.is_some() { bytes / 2 } else { bytes };
-        self.0.state.lock().unwrap().room = share.max(LEAST) as usize;
+        let mut st = self.0.state.lock().unwrap();
+        st.room = share.max(LEAST) as usize;
+        st.trim_spare(false);
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -1988,7 +2051,8 @@ mod tests {
                                     sink.write_at(at, &vec![b'x'; part.len()]).unwrap();
                                 }
                                 sink.write_at(at, &want[part]).unwrap();
-                                let held = sink.0.state.lock().unwrap().held;
+                                let st = sink.0.state.lock().unwrap();
+                                let held = st.held + st.spare_bytes;
                                 assert!(held <= room.max(size), "{case}: {held} B held");
                             }
                         });
@@ -2011,6 +2075,7 @@ mod tests {
             }
             sink.flush().unwrap();
             assert!(!dirty(), "{case}: digits are flushed");
+            assert_eq!(sink.0.state.lock().unwrap().spare_bytes, 0, "{case}: spares freed");
             let so_far = std::fs::read(&path).unwrap();
             for part in (0..(chunks / 2)).map(part_of) {
                 assert!(so_far[part.clone()] == want[part.clone()], "{case}: {part:?} flushed");
