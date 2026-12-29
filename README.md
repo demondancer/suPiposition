@@ -46,13 +46,13 @@ Each run prints stage timings, y-cruncher-compatible 64-bit `Dec Hash`, huge-pag
 
 ## Performance
 
-Evaluated on an **AMD Ryzen 7 9850X3D** (8 cores / 16 threads, 96 MiB L3), 48 GB RAM, Samsung SSD 9100 PRO NVMe, NVIDIA GeForce RTX 5070 (12 GB VRAM, 10.91 GiB available, storage only), Windows 11 26H2 (`VBS=0`), Rust 1.100.1, against **y-cruncher v0.8.7.9547b** [11] (`24-ZN5 ~ Komari`, locked 2 MiB pages, digit output disabled). suPiposition writes full digit output and verifies every product and conversion node; all digits and `Dec Hash` values match identically through `10¹⁰` digits.
+Evaluated on an **AMD Ryzen 7 9850X3D** (8 cores / 16 threads, 96 MiB L3), 48 GB RAM, Samsung SSD 9100 PRO NVMe, NVIDIA GeForce RTX 5070 (12 GB VRAM, 10.91 GiB available, storage only), Windows 11 26H2 (`VBS=0`), Rust 1.100.1–1.101.0, against **y-cruncher v0.8.7.9547b** [11] (`24-ZN5 ~ Komari`, locked 2 MiB pages, digit output disabled). suPiposition writes full digit output and verifies every product and conversion node; all digits and `Dec Hash` values match identically through `10¹⁰` digits.
 
 ### In Memory (3 cooled runs each, 20 s rest, bounded 2 MiB `Transforms` large pages)
 
 | Digits | suPiposition Wall (med / best) | y-cruncher Wall (med) | Wall Ratio | suPiposition Compute (med) | y-cruncher Compute (med) | Compute Ratio |
 |---:|---:|---:|---:|---:|---:|---:|
-| 10⁹ | **12.825 s** / **12.764 s** | 18.159 s | **1.416×** | **12.725 s** | 17.214 s | **1.353×** |
+| 10⁹ | **12.777 s** / **12.725 s** | 18.159 s | **1.421×** | **12.735 s** | 17.214 s | **1.352×** |
 | 5 × 10⁹ | **80.750 s** / **79.216 s** | 111.227 s | **1.377×** | **80.659 s** | 106.678 s | **1.323×** |
 
 Across `10⁶`–`5 × 10⁹` digits, start-to-end speedup reaches **≥ 1.37×** from `5 × 10⁸` upward (`1.04–1.29×` at `10⁷–2.5 × 10⁸`).
