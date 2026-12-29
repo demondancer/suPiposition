@@ -15,7 +15,8 @@
 //!   part of the file in buffers on the heap).
 //! - Data format: Raw Win32 FFI (`kernel32`, `advapi32`, `ntdll`) with zero external crates.
 //! - Work & bytes moved: Startup topology discovery; zero-copy direct NVMe/SSD transfers when
-//!   4096-aligned (4096-aligned bounce buffer only for unaligned edges).
+//!   4096-aligned (4096-aligned bounce buffer only for unaligned edges); digits copied once by
+//!   workers into recycled 4096-aligned buffers written directly via `WriteFileGather`.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::BTreeMap;
@@ -314,6 +315,13 @@ unsafe extern "system" {
         lp_number_of_bytes_written: *mut Dword,
         lp_overlapped: *mut Overlapped,
     ) -> Bool;
+    fn WriteFileGather(
+        h_file: Handle,
+        a_segment_array: *const u64,
+        n_number_of_bytes_to_write: Dword,
+        lp_reserved: *mut Dword,
+        lp_overlapped: *mut Overlapped,
+    ) -> Bool;
     fn GetOverlappedResult(
         h_file: Handle,
         lp_overlapped: *mut Overlapped,
@@ -321,12 +329,6 @@ unsafe extern "system" {
         b_wait: Bool,
     ) -> Bool;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
-    fn WaitForMultipleObjects(
-        n_count: Dword,
-        lp_handles: *const Handle,
-        b_wait_all: Bool,
-        dw_milliseconds: Dword,
-    ) -> Dword;
     fn ResetEvent(h_event: Handle) -> Bool;
     fn CancelIoEx(h_file: Handle, lp_overlapped: *mut Overlapped) -> Bool;
     fn GetVolumePathNameW(
@@ -2017,211 +2019,634 @@ thread_local! {
 }
 
 const ASYNC_WRITER_MIN_FILE_BYTES: u64 = 32 * 1024 * 1024;
-/// What the writer may hold of digits that are not yet written: a sixteenth of the file, within
-/// these bounds, and less where the run has less to spare (`WriterRoom`). Its buffers are part of
-/// the program's own heap, which is outside the arenas, so the bound is on the capacity of the
-/// buffers and not on what is in them. Free buffers are kept for the next chunks up to half as
-/// much again.
-const ASYNC_WRITER_CAP_MIN_BYTES: usize = 32 * 1024 * 1024;
-const ASYNC_WRITER_CAP_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum concurrent overlapped `WriteFile` operations pipelined by `supi-digit-writer`.
-const ASYNC_WRITER_MAX_INFLIGHT: usize = 8;
-/// Sector alignment for `FILE_FLAG_NO_BUFFERING` direct output writes, and the largest and the
-/// smallest stripe the file is written in: chunks that follow one another are written together, up
-/// to a stripe.
 const DIRECT_SECTOR_BYTES: usize = 4096;
-const DIRECT_STRIPE_BYTES: usize = 4 * 1024 * 1024;
-const DIRECT_STRIPE_MIN_BYTES: usize = 128 * 1024;
-const DIRECT_MAX_INFLIGHT: usize = 4;
+/// The digit file is written in 4 KiB blocks, at multiples of 4 KiB in the file and in memory,
+/// matching `FILE_FLAG_NO_BUFFERING` and `WriteFileGather` requirements.
+const DIGIT_BLOCK: usize = DIRECT_SECTOR_BYTES;
+/// A call to the file coalesces contiguous chunks up to this many bytes or buffers.
+const DIGIT_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+const DIGIT_BATCH_BUFFERS: usize = 1024;
+const OUTPUT_IO_TIMEOUT_SECS: u32 = 30;
 
-/// How the writer shares out the memory it may hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WriterRoom {
-    /// Most that waits to be written, by the capacity of the buffers.
-    cap_bytes: usize,
-    /// Size of the buffers that whole stripes are written from.
-    stripe_bytes: usize,
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+struct DigitBlock([u8; DIGIT_BLOCK]);
+
+fn bytes_of(blocks: &[DigitBlock]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr().cast(), size_of_val(blocks)) }
 }
 
-impl WriterRoom {
-    /// The shares of a file of `full_size` bytes that make up no more than `room` together. The
-    /// stripes take up to half of it: those under way and the one being filled. The other half is
-    /// for the chunks that wait, with the free buffers kept for the next ones (half as much) and
-    /// the one that the writer has in hand (a quarter).
-    fn within(room: usize, full_size: u64) -> Self {
-        let stripes = DIRECT_MAX_INFLIGHT + 1;
-        let most = usize::try_from(full_size / 16)
-            .unwrap_or(usize::MAX)
-            .clamp(ASYNC_WRITER_CAP_MIN_BYTES, ASYNC_WRITER_CAP_MAX_BYTES);
-        let stripe = (room / (2 * stripes)).clamp(DIRECT_STRIPE_MIN_BYTES, DIRECT_STRIPE_BYTES);
-        let stripe_bytes = 1 << stripe.ilog2();
-        Self {
-            cap_bytes: (room.saturating_sub(stripes * stripe_bytes) / 7 * 4)
-                .clamp(4 * DIRECT_STRIPE_MIN_BYTES, most),
-            stripe_bytes,
-        }
-    }
+/// Shared state for a digit file of `ASYNC_WRITER_MIN_FILE_BYTES` or more. Workers copy aligned
+/// 4 KiB blocks once into recycled 4 KiB-aligned buffers (`DigitBlock`) and return to radix
+/// conversion, while `supi-digits` coalesces contiguous blocks into `WriteFileGather` direct
+/// transfers (falling back to overlapped `WriteFile`) and merges partial 4 KiB edge blocks in
+/// memory.
+struct DigitFile {
+    handle: Handle,
+    direct: bool,
+    full_size: u64,
+    aligned_full: u64,
+    patience: u32,
+    io_timed_out: AtomicBool,
+    state: Mutex<DigitState>,
+    work: Condvar,
+    done: Condvar,
 }
 
-struct AlignedDirectBuf {
-    ptr: *mut u8,
-    cap: usize,
-    len: usize,
-}
+unsafe impl Send for DigitFile {}
+unsafe impl Sync for DigitFile {}
 
-unsafe impl Send for AlignedDirectBuf {}
-
-impl AlignedDirectBuf {
-    /// No buffer yet.
-    const NONE: Self = Self {
-        ptr: null_mut(),
-        cap: 0,
-        len: 0,
-    };
-
-    fn new(cap: usize) -> Option<Self> {
-        let cap_al = (cap.max(DIRECT_SECTOR_BYTES) + DIRECT_SECTOR_BYTES - 1) & !(DIRECT_SECTOR_BYTES - 1);
-        let layout = Layout::from_size_align(cap_al, DIRECT_SECTOR_BYTES).ok()?;
-        let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return None;
-        }
-        Some(Self {
-            ptr,
-            cap: cap_al,
-            len: 0,
-        })
-    }
-
-    #[inline]
-    fn as_mut_full(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) }
-    }
-}
-
-impl Drop for AlignedDirectBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.cap > 0 {
-            if let Ok(layout) = Layout::from_size_align(self.cap, DIRECT_SECTOR_BYTES) {
-                unsafe {
-                    dealloc(self.ptr, layout);
-                }
-            }
-        }
-    }
-}
-
-/// The stripes of the direct writer, each made when it is first needed: the writer is there from
-/// the start of a run, and what it does not use until the digits come belongs to the series.
-struct Stripes {
-    bytes: usize,
-    made: usize,
-    free: Vec<AlignedDirectBuf>,
-}
-
-impl Stripes {
-    /// A free stripe, or a new one while there are fewer than the writes under way and the one
-    /// being filled take.
-    fn take(&mut self) -> Option<AlignedDirectBuf> {
-        if let Some(b) = self.free.pop() {
-            return Some(b);
-        }
-        if self.made > DIRECT_MAX_INFLIGHT {
-            return None;
-        }
-        let b = AlignedDirectBuf::new(self.bytes)?;
-        self.made += 1;
-        Some(b)
-    }
-}
-
-struct AsyncWriterState {
-    pending: std::collections::BTreeMap<u64, Vec<u8>>,
-    /// Capacity of the buffers in `pending`, of those being filled for it, and of those that
-    /// overlapped writes are reading.
-    pending_bytes: usize,
-    pool: Vec<Vec<u8>>,
-    /// Capacity of the buffers in `pool`.
-    pool_bytes: usize,
-    room: WriterRoom,
-    /// Callers that `queue` holds back until the writer has written more.
-    held_back: usize,
-    err: Option<String>,
-    flush_req_gen: u64,
-    flush_done_gen: u64,
+#[derive(Default)]
+struct DigitState {
+    /// Whole aligned blocks waiting for the writer, by file offset.
+    queue: BTreeMap<u64, Waiting>,
+    /// File byte range currently being written by the writer thread.
+    under_way: std::ops::Range<u64>,
+    /// Bytes held across active copies, `queue`, and `under_way`, and the room limit.
+    held: usize,
+    room: usize,
+    /// Multi-block aligned buffers kept for reuse within `held + spare_bytes <= room`.
+    spare: Vec<Vec<DigitBlock>>,
+    spare_bytes: usize,
+    /// Partial 4 KiB boundary blocks assembled in memory until complete or flushed.
+    parts: BTreeMap<u64, PartBlock>,
+    /// Callers currently blocked waiting for room, ordering, or flush drain.
+    waiting_callers: usize,
+    /// Highest sequential file offset known valid on disk (prevents NTFS VDL gap zeroing when
+    /// `SetFileValidData` is unavailable; `u64::MAX` when unrestricted).
+    vdl: u64,
+    dirty: bool,
+    flush: bool,
     closing: bool,
+    finished: u64,
+    failed: Option<String>,
 }
 
-impl AsyncWriterState {
-    /// Whether a chunk that waits has any of the `len` bytes of the file from `offset` on. Those
-    /// that wait have no byte in common, so the last one to begin before the end of the bytes is
-    /// also the last to end.
-    fn waits_at(&self, offset: u64, len: usize) -> bool {
-        self.pending
-            .range(..offset + len as u64)
-            .next_back()
-            .is_some_and(|(&k, b)| k + b.len() as u64 > offset)
-    }
-
-    /// Keeps a buffer that has been written for a later chunk, while the free ones stay within
-    /// half the bound.
-    fn give_back(&mut self, buf: Vec<u8>) {
-        if self.pool_bytes.saturating_add(buf.capacity()) <= self.room.cap_bytes / 2 {
-            self.pool_bytes += buf.capacity();
-            self.pool.push(buf);
-        }
-    }
+struct Waiting {
+    bytes: usize,
+    blocks: Vec<DigitBlock>,
 }
 
-struct AsyncDigitWriter {
-    shared: Arc<(Mutex<AsyncWriterState>, Condvar, Condvar)>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+struct PartBlock {
+    block: Vec<DigitBlock>,
+    come: Vec<bool>,
 }
 
-impl AsyncDigitWriter {
-    /// Hands the writer the first bytes of a chunk and returns how many it took.
-    ///
-    /// It takes up to a quarter of its bound at a time. Chunks that are not the next in the file
-    /// are written once the bound is three quarters full or a caller is held back, so a caller
-    /// always waits for something the writer is about to write. Chunks wait in the order of the
-    /// file and not of their age, so digits that are written again are held back until those of
-    /// the first time are out of the way.
-    fn queue(&self, file_offset: u64, bytes: &[u8]) -> Result<usize, String> {
-        let (mu, cv_writer, cv_caller) = &*self.shared;
-        // The room is taken before the chunk is copied, so that the buffers waiting and the
-        // ones being filled stay within the bound together.
-        let (mut buf, len) = {
-            let mut st = mu.lock().unwrap();
-            loop {
-                if let Some(ref e) = st.err {
-                    return Err(e.clone());
-                }
-                let len = bytes.len().min(st.room.cap_bytes / 4);
-                let takes = st.pool.last().map_or(len, |b| b.capacity().max(len));
-                let has_room = st.pending_bytes == 0
-                    || st.pending_bytes.saturating_add(takes) <= st.room.cap_bytes;
-                if has_room && !st.waits_at(file_offset, len) {
-                    let buf = st.pool.pop().unwrap_or_default();
-                    st.pool_bytes = st.pool_bytes.saturating_sub(buf.capacity());
-                    st.pending_bytes = st.pending_bytes.saturating_add(takes);
-                    break (buf, len);
-                }
-                st.held_back += 1;
-                cv_writer.notify_one();
-                st = cv_caller.wait(st).unwrap();
-                st.held_back -= 1;
+type DigitGuard<'a> = std::sync::MutexGuard<'a, DigitState>;
+
+impl DigitState {
+    fn trim_spare(&mut self, all: bool) {
+        while let Some(v) = self.spare.last() {
+            if !all && self.held + self.spare_bytes <= self.room {
+                break;
             }
-        };
-        buf.clear();
-        buf.reserve_exact(len);
-        buf.extend_from_slice(&bytes[..len]);
-        let mut st = mu.lock().unwrap();
-        if let Some(ref e) = st.err {
-            return Err(e.clone());
+            self.spare_bytes -= v.capacity() * DIGIT_BLOCK;
+            self.spare.pop();
         }
-        st.pending.insert(file_offset, buf);
-        cv_writer.notify_one();
-        Ok(len)
+    }
+
+    fn take_spare(&mut self, blocks: usize) -> Option<Vec<DigitBlock>> {
+        let limit = blocks.saturating_mul(2);
+        let idx = self
+            .spare
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.capacity() >= blocks && v.capacity() <= limit)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i)?;
+        let mut v = self.spare.swap_remove(idx);
+        self.spare_bytes -= v.capacity() * DIGIT_BLOCK;
+        v.clear();
+        Some(v)
+    }
+
+    fn keep_spare(&mut self, batch: Vec<Vec<DigitBlock>>) {
+        for mut v in batch {
+            let cap_bytes = v.capacity() * DIGIT_BLOCK;
+            if v.capacity() > 1 && self.held + self.spare_bytes + cap_bytes <= self.room {
+                v.clear();
+                self.spare_bytes += cap_bytes;
+                self.spare.push(v);
+            }
+        }
+    }
+
+    /// Takes the lowest-offset contiguous batch ready to write. When NTFS `ValidDataLength` is
+    /// still advancing from 0 (`vdl < u64::MAX`), prefers sequential offsets near `vdl` until
+    /// buffers reach three quarters of `room`, a caller waits, or flush/close arrives.
+    fn next_batch(&mut self) -> Option<Vec<Vec<DigitBlock>>> {
+        let start = *self.queue.first_key_value()?.0;
+        if start > self.vdl.saturating_add(DIGIT_BLOCK as u64)
+            && self.held < (self.room / 4) * 3
+            && self.waiting_callers == 0
+            && !self.flush
+            && !self.closing
+        {
+            return None;
+        }
+        let mut end = start;
+        let mut batch = Vec::new();
+        while end - start < DIGIT_BATCH_BYTES
+            && batch.len() < DIGIT_BATCH_BUFFERS
+            && let Some(digits) = self.queue.remove(&end)
+        {
+            end += digits.bytes as u64;
+            batch.push(digits.blocks);
+        }
+        self.under_way = start..end;
+        if end > self.vdl {
+            self.vdl = end;
+        }
+        Some(batch)
+    }
+
+    fn on_the_way_to(&self, part: &std::ops::Range<u64>) -> bool {
+        let meets = |at: u64, end: u64| at < part.end && part.start < end;
+        let last = self.queue.range(..part.end).next_back();
+        meets(self.under_way.start, self.under_way.end)
+            || last.is_some_and(|(&at, digits)| meets(at, at + digits.bytes as u64))
+    }
+}
+
+impl DigitFile {
+    fn state(&self) -> Result<DigitGuard<'_>, String> {
+        Self::unless_failed(self.state.lock().unwrap())
+    }
+
+    fn unless_failed(st: DigitGuard<'_>) -> Result<DigitGuard<'_>, String> {
+        match st.failed.clone() {
+            Some(e) => Err(e),
+            None => Ok(st),
+        }
+    }
+
+    fn wait<'a>(&'a self, mut st: DigitGuard<'a>) -> Result<DigitGuard<'a>, String> {
+        let before = st.finished;
+        let mut seconds = 0u64;
+        loop {
+            let nothing = |st: &mut DigitState| st.finished == before && st.failed.is_none();
+            let (next, turn) = self
+                .done
+                .wait_timeout_while(st, std::time::Duration::from_secs(1), nothing)
+                .unwrap();
+            st = next;
+            if !turn.timed_out() {
+                return Self::unless_failed(st);
+            }
+            seconds += 1;
+            let mib_under_way = (st.under_way.end - st.under_way.start) >> 20;
+            if seconds >= u64::from(self.patience) * (1 + mib_under_way) {
+                self.io_timed_out.store(true, Ordering::Release);
+                let e = format!("Output file operation timed out after {seconds}s");
+                st.failed = Some(e.clone());
+                return Err(e);
+            }
+        }
+    }
+
+    fn make_way(&self, part: &std::ops::Range<u64>) -> Result<DigitGuard<'_>, String> {
+        let len = (part.end - part.start) as usize;
+        let mut st = self.state()?;
+        while st.held > 0 && (st.held + len > st.room || st.on_the_way_to(part)) {
+            st.waiting_callers += 1;
+            self.work.notify_one();
+            match self.wait(st) {
+                Ok(mut next) => {
+                    next.waiting_callers -= 1;
+                    st = next;
+                }
+                Err(e) => {
+                    self.state.lock().unwrap().waiting_callers -= 1;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(st)
+    }
+
+    fn pass_on(&self, offset: u64, blocks: &[[u8; DIGIT_BLOCK]]) -> Result<(), String> {
+        let part = offset..(offset + size_of_val(blocks) as u64);
+        let mut st = self.make_way(&part)?;
+        st.held += size_of_val(blocks);
+        st.dirty = true;
+        st.parts.retain(|at, _| !part.contains(at));
+        let reused = st.take_spare(blocks.len());
+        st.trim_spare(false);
+        drop(st);
+        let mut copy = reused.unwrap_or_else(|| Vec::<DigitBlock>::with_capacity(blocks.len()));
+        unsafe {
+            let (from, to) = (blocks.as_ptr(), copy.as_mut_ptr().cast());
+            std::ptr::copy_nonoverlapping::<[u8; DIGIT_BLOCK]>(from, to, blocks.len());
+            copy.set_len(blocks.len());
+        }
+        let digits = Waiting { bytes: size_of_val(blocks), blocks: copy };
+        self.state.lock().unwrap().queue.insert(offset, digits);
+        self.work.notify_one();
+        Ok(())
+    }
+
+    fn keep(&self, offset: u64, digits: &[u8]) -> Result<(), String> {
+        if digits.is_empty() {
+            return Ok(());
+        }
+        let into = (offset % DIGIT_BLOCK as u64) as usize;
+        let first = offset - into as u64;
+        let mut st = self.state()?;
+        st.dirty = true;
+        let part = st.parts.entry(first).or_insert_with(|| PartBlock {
+            block: vec![DigitBlock([0; DIGIT_BLOCK])],
+            come: vec![false; DIGIT_BLOCK],
+        });
+        part.block[0].0[into..(into + digits.len())].copy_from_slice(digits);
+        part.come[into..(into + digits.len())].fill(true);
+        let whole =
+            |st: &DigitState| st.parts.get(&first).is_some_and(|p| !p.come.contains(&false));
+        if !whole(&st) {
+            return Ok(());
+        }
+        drop(st);
+        let mut st = self.make_way(&(first..(first + DIGIT_BLOCK as u64)))?;
+        if whole(&st)
+            && let Some(part) = st.parts.remove(&first)
+        {
+            st.held += DIGIT_BLOCK;
+            st.trim_spare(false);
+            st.queue.insert(first, Waiting { bytes: DIGIT_BLOCK, blocks: part.block });
+            self.work.notify_one();
+        }
+        Ok(())
+    }
+
+    fn wait_overlapped(
+        &self,
+        ev: Handle,
+        ov: &mut Box<Overlapped>,
+        bytes: usize,
+        op_name: &str,
+    ) -> Result<bool, String> {
+        let timeout_ms = u64::from(self.patience)
+            .saturating_mul(1 + ((bytes as u64) >> 20))
+            .saturating_mul(1000)
+            .min(Dword::MAX as u64) as Dword;
+        let wait_rc = unsafe { WaitForSingleObject(ev, timeout_ms) };
+        if wait_rc == WAIT_TIMEOUT {
+            unsafe {
+                let _ = CancelIoEx(self.handle, ov.as_mut());
+                if WaitForSingleObject(ev, 500) == WAIT_TIMEOUT {
+                    self.io_timed_out.store(true, Ordering::Release);
+                    return Ok(false);
+                }
+                let mut dummy: Dword = 0;
+                let _ = GetOverlappedResult(self.handle, ov.as_mut(), &mut dummy, 0);
+            }
+            return Err(format!("Output file {op_name} timed out after {timeout_ms} ms"));
+        }
+        let mut transferred: Dword = 0;
+        let ok = unsafe { GetOverlappedResult(self.handle, ov.as_mut(), &mut transferred, 0) };
+        if wait_rc != WAIT_OBJECT_0 || ok == 0 {
+            return Err(format!(
+                "Output file {op_name} failed (Win32 error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        if (transferred as usize) != bytes {
+            return Err(format!("Output file {op_name} short transfer"));
+        }
+        Ok(true)
+    }
+
+    fn write_slice_sync(&self, ev: Handle, offset: u64, data: &[u8]) -> Result<(), String> {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let chunk = (data.len() - pos).min(16 * 1024 * 1024);
+            let cur_off = offset + pos as u64;
+            let mut ov = Box::new(Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: (cur_off & 0xFFFF_FFFF) as Dword,
+                offset_high: (cur_off >> 32) as Dword,
+                h_event: ev,
+            });
+            unsafe {
+                let _ = ResetEvent(ev);
+                let mut written: Dword = 0;
+                let ok = WriteFile(
+                    self.handle,
+                    data.as_ptr().add(pos),
+                    chunk as Dword,
+                    &mut written,
+                    ov.as_mut(),
+                );
+                if ok == 0 {
+                    let err = GetLastError();
+                    if err != ERROR_IO_PENDING {
+                        return Err(format!("Output file WriteFile failed (Win32 error {err})"));
+                    }
+                    if !self.wait_overlapped(ev, &mut ov, chunk, "WriteFile")? {
+                        std::mem::forget(ov);
+                        return Err("Output file WriteFile timed out (I/O stuck)".to_string());
+                    }
+                } else if (written as usize) != chunk {
+                    return Err("Output file WriteFile short write".to_string());
+                }
+            }
+            pos += chunk;
+        }
+        Ok(())
+    }
+
+    fn read_block_sync(&self, ev: Handle, offset: u64, dst: &mut DigitBlock) -> Result<(), String> {
+        let mut ov = Box::new(Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: (offset & 0xFFFF_FFFF) as Dword,
+            offset_high: (offset >> 32) as Dword,
+            h_event: ev,
+        });
+        unsafe {
+            let _ = ResetEvent(ev);
+            let mut got: Dword = 0;
+            let ok = ReadFile(
+                self.handle,
+                dst.0.as_mut_ptr(),
+                DIGIT_BLOCK as Dword,
+                &mut got,
+                ov.as_mut(),
+            );
+            if ok == 0 {
+                let err = GetLastError();
+                if err != ERROR_IO_PENDING {
+                    return Err(format!("Output file ReadFile failed (Win32 error {err})"));
+                }
+                if !self.wait_overlapped(ev, &mut ov, DIGIT_BLOCK, "ReadFile")? {
+                    std::mem::forget(ov);
+                    return Err("Output file ReadFile timed out (I/O stuck)".to_string());
+                }
+            } else if (got as usize) != DIGIT_BLOCK {
+                return Err("Output file ReadFile short read".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_batch_gather(
+        &self,
+        ev: Handle,
+        offset: u64,
+        batch: &mut Vec<Vec<DigitBlock>>,
+        segments: &mut Vec<u64>,
+        gather_ok: &mut bool,
+    ) -> Result<(), String> {
+        if self.direct && *gather_ok && batch.len() > 1 {
+            segments.clear();
+            let mut total_blocks = 0usize;
+            for v in batch.iter() {
+                total_blocks += v.len();
+                for b in v.iter() {
+                    segments.push((b as *const DigitBlock) as usize as u64);
+                }
+            }
+            segments.push(0);
+            let total_bytes = total_blocks * DIGIT_BLOCK;
+            let mut ov = Box::new(Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: (offset & 0xFFFF_FFFF) as Dword,
+                offset_high: (offset >> 32) as Dword,
+                h_event: ev,
+            });
+            unsafe {
+                let _ = ResetEvent(ev);
+                let ok = WriteFileGather(
+                    self.handle,
+                    segments.as_ptr(),
+                    total_bytes as Dword,
+                    null_mut(),
+                    ov.as_mut(),
+                );
+                if ok != 0 {
+                    let mut transferred: Dword = 0;
+                    if GetOverlappedResult(self.handle, ov.as_mut(), &mut transferred, 1) == 0 {
+                        return Err(format!(
+                            "Output file WriteFileGather failed (Win32 error {})",
+                            GetLastError()
+                        ));
+                    }
+                    if (transferred as usize) != total_bytes {
+                        return Err("Output file WriteFileGather short transfer".to_string());
+                    }
+                    return Ok(());
+                }
+                let err = GetLastError();
+                if err == ERROR_IO_PENDING {
+                    if !self.wait_overlapped(ev, &mut ov, total_bytes, "WriteFileGather")? {
+                        std::mem::forget(ov);
+                        std::mem::forget(std::mem::take(batch));
+                        std::mem::forget(std::mem::take(segments));
+                        return Err(
+                            "Output file WriteFileGather timed out (I/O stuck)".to_string()
+                        );
+                    }
+                    return Ok(());
+                }
+                if err == 87 || err == 50 {
+                    *gather_ok = false;
+                } else {
+                    return Err(format!(
+                        "Output file WriteFileGather failed (Win32 error {err})"
+                    ));
+                }
+            }
+        }
+        let mut at = offset;
+        for blocks in batch.iter() {
+            let sl = bytes_of(blocks);
+            self.write_slice_sync(ev, at, sl)?;
+            at += sl.len() as u64;
+        }
+        Ok(())
+    }
+
+    fn ensure_aligned_eof(&self, file_truncated: &mut bool) -> Result<(), String> {
+        if self.direct && *file_truncated && self.aligned_full > self.full_size {
+            unsafe {
+                if SetFilePointerEx(self.handle, self.aligned_full as i64, null_mut(), 0) == 0
+                    || SetEndOfFile(self.handle) == 0
+                {
+                    return Err(format!(
+                        "Output file SetEndOfFile({}) failed (Win32 error {})",
+                        self.aligned_full,
+                        GetLastError()
+                    ));
+                }
+            }
+            *file_truncated = false;
+        }
+        Ok(())
+    }
+
+    fn truncate_to_full(&self, file_truncated: &mut bool) -> Result<(), String> {
+        if self.direct && !*file_truncated && self.aligned_full > self.full_size {
+            unsafe {
+                if SetFilePointerEx(self.handle, self.full_size as i64, null_mut(), 0) == 0
+                    || SetEndOfFile(self.handle) == 0
+                {
+                    return Err(format!(
+                        "Output file SetEndOfFile({}) failed (Win32 error {})",
+                        self.full_size,
+                        GetLastError()
+                    ));
+                }
+            }
+            *file_truncated = true;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        ev: Handle,
+        parts: &mut BTreeMap<u64, PartBlock>,
+        sec_buf: &mut DigitBlock,
+        file_truncated: &mut bool,
+    ) -> Result<(), String> {
+        if !parts.is_empty() {
+            self.ensure_aligned_eof(file_truncated)?;
+        }
+        if self.direct {
+            for (&first, part) in parts.iter_mut() {
+                let valid_len = (self.full_size - first).min(DIGIT_BLOCK as u64) as usize;
+                let all_valid = part.come[..valid_len].iter().all(|&c| c);
+                if all_valid {
+                    part.block[0].0[valid_len..DIGIT_BLOCK].fill(0);
+                    self.write_slice_sync(ev, first, bytes_of(&part.block))?;
+                } else {
+                    self.read_block_sync(ev, first, sec_buf)?;
+                    let mut at = 0;
+                    for run in part.come.chunk_by(|a, b| a == b) {
+                        let end = at + run.len();
+                        if run[0] {
+                            sec_buf.0[at..end].copy_from_slice(&part.block[0].0[at..end]);
+                        }
+                        at = end;
+                    }
+                    if valid_len < DIGIT_BLOCK {
+                        sec_buf.0[valid_len..DIGIT_BLOCK].fill(0);
+                    }
+                    self.write_slice_sync(ev, first, &sec_buf.0)?;
+                }
+            }
+            self.truncate_to_full(file_truncated)?;
+        } else {
+            for (&first, part) in parts.iter() {
+                let mut at = 0;
+                for run in part.come.chunk_by(|a, b| a == b) {
+                    let end = at + run.len();
+                    if run[0] {
+                        self.write_slice_sync(
+                            ev,
+                            first + at as u64,
+                            &bytes_of(&part.block)[at..end],
+                        )?;
+                    }
+                    at = end;
+                }
+            }
+        }
+        if unsafe { FlushFileBuffers(self.handle) } == 0 {
+            return Err(format!(
+                "Output file FlushFileBuffers failed (Win32 error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_what_comes(&self) {
+        let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if ev.is_null() {
+            let mut st = self.state.lock().unwrap();
+            st.failed = Some(format!(
+                "Output file CreateEventW failed (Win32 error {})",
+                unsafe { GetLastError() }
+            ));
+            st.flush = false;
+            st.finished += 1;
+            self.done.notify_all();
+            return;
+        }
+        let mut segments: Vec<u64> = Vec::new();
+        let mut gather_ok = true;
+        let mut sec_buf = Some(Box::new(DigitBlock([0; DIGIT_BLOCK])));
+        let mut file_truncated = false;
+
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.failed.is_some() {
+                st.queue.clear();
+                st.trim_spare(true);
+                st.flush = false;
+                self.done.notify_all();
+            }
+            let result = if let Some(mut batch) = st.next_batch() {
+                let part = st.under_way.clone();
+                drop(st);
+                let result = self.ensure_aligned_eof(&mut file_truncated).and_then(|()| {
+                    self.write_batch_gather(
+                        ev,
+                        part.start,
+                        &mut batch,
+                        &mut segments,
+                        &mut gather_ok,
+                    )
+                });
+                let stuck = self.io_timed_out.load(Ordering::Acquire);
+                if stuck {
+                    std::mem::forget(batch);
+                    batch = Vec::new();
+                }
+                st = self.state.lock().unwrap();
+                st.held -= (part.end - part.start) as usize;
+                st.under_way = 0..0;
+                if result.is_ok() {
+                    st.keep_spare(batch);
+                }
+                result
+            } else if st.flush {
+                let mut parts = std::mem::take(&mut st.parts);
+                drop(st);
+                let result = if let Some(sb) = sec_buf.as_mut() {
+                    self.finish(ev, &mut parts, sb, &mut file_truncated)
+                } else {
+                    Err("Output file I/O previously timed out".to_string())
+                };
+                if self.io_timed_out.load(Ordering::Acquire) {
+                    std::mem::forget(parts);
+                    std::mem::forget(sec_buf.take());
+                }
+                st = self.state.lock().unwrap();
+                st.trim_spare(true);
+                st.flush = false;
+                result
+            } else if st.closing {
+                drop(st);
+                if !self.io_timed_out.load(Ordering::Acquire) {
+                    let _ = self.truncate_to_full(&mut file_truncated);
+                    unsafe {
+                        let _ = CloseHandle(ev);
+                    }
+                }
+                return;
+            } else {
+                st = self.work.wait(st).unwrap();
+                continue;
+            };
+            if let Err(e) = result {
+                st.failed.get_or_insert(e);
+            }
+            st.finished += 1;
+            self.done.notify_all();
+        }
     }
 }
 
@@ -2229,10 +2654,8 @@ pub struct WinFileDigitSink {
     handle: Handle,
     full_size: u64,
     dirty: AtomicBool,
-    /// Set if a timed flush or overlapped cancellation left an I/O stuck in the kernel, so `Drop`
-    /// avoids blocking on `CloseHandle`.
-    io_timed_out: Arc<AtomicBool>,
-    async_writer: Option<AsyncDigitWriter>,
+    io_timed_out: AtomicBool,
+    async_file: Option<(Arc<DigitFile>, Mutex<Option<std::thread::JoinHandle<()>>>)>,
 }
 
 unsafe impl Send for WinFileDigitSink {}
@@ -2240,477 +2663,45 @@ unsafe impl Sync for WinFileDigitSink {}
 
 impl WinFileDigitSink {
     fn new_sink(handle: Handle, full_size: u64) -> Self {
-        Self::new_sink_ext(handle, full_size, false)
+        Self::new_sink_ext(handle, full_size, false, false)
     }
 
-    fn new_sink_ext(handle: Handle, full_size: u64, no_buffering: bool) -> Self {
-        let io_timed_out = Arc::new(AtomicBool::new(false));
-        let async_writer = if full_size >= ASYNC_WRITER_MIN_FILE_BYTES {
-            let shared = Arc::new((
-                Mutex::new(AsyncWriterState {
-                    pending: std::collections::BTreeMap::new(),
-                    pending_bytes: 0,
-                    pool: Vec::new(),
-                    pool_bytes: 0,
-                    room: WriterRoom::within(usize::MAX, full_size),
-                    held_back: 0,
-                    err: None,
-                    flush_req_gen: 0,
-                    flush_done_gen: 0,
-                    closing: false,
-                }),
-                Condvar::new(),
-                Condvar::new(),
-            ));
-            let shared_bg = Arc::clone(&shared);
-            let timed_bg = Arc::clone(&io_timed_out);
-            let h_usize = handle as usize;
-            let th = if no_buffering {
-                std::thread::Builder::new()
-                    .name("supi-digit-writer".to_string())
-                    .spawn(move || {
-                        unsafe {
-                            let _ = SetThreadPriority(GetCurrentThread(), 1);
-                        }
-                        Self::run_direct_writer(h_usize as Handle, full_size, &shared_bg, &timed_bg);
-                    })
-                    .ok()
+    fn new_sink_ext(
+        handle: Handle,
+        full_size: u64,
+        no_buffering: bool,
+        valid_data_set: bool,
+    ) -> Self {
+        let async_file = if full_size >= ASYNC_WRITER_MIN_FILE_BYTES {
+            let aligned_full = if no_buffering {
+                length_under_way(full_size)
             } else {
-                std::thread::Builder::new()
-                    .name("supi-digit-writer".to_string())
-                    .spawn(move || {
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), 2);
-                    }
-                    let h = h_usize as Handle;
-                    let (mu, cv_writer, cv_caller) = &*shared_bg;
-                    let mut next_off: u64 = 0;
-
-                    struct InFlightWrite {
-                        off: u64,
-                        end: u64,
-                        buf: Vec<u8>,
-                        is_joined: bool,
-                        accounted_bytes: usize,
-                        ov: Box<Overlapped>,
-                        event: Handle,
-                        submitted_at: std::time::Instant,
-                    }
-
-                    let mut free_events: Vec<Handle> = Vec::with_capacity(ASYNC_WRITER_MAX_INFLIGHT);
-                    for _ in 0..ASYNC_WRITER_MAX_INFLIGHT {
-                        let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
-                        if !ev.is_null() {
-                            free_events.push(ev);
-                        }
-                    }
-                    let max_inflight = free_events.len().max(1);
-                    let mut in_flight: Vec<InFlightWrite> = Vec::with_capacity(max_inflight);
-                    let mut free_joined: Vec<Vec<u8>> = Vec::with_capacity(max_inflight);
-
-                    let complete_op = |mut op: InFlightWrite,
-                                       free_events: &mut Vec<Handle>,
-                                       free_joined: &mut Vec<Vec<u8>>,
-                                       st: &mut AsyncWriterState| {
-                        let mut written: Dword = 0;
-                        let ok = unsafe {
-                            GetOverlappedResult(h, op.ov.as_mut(), &mut written, 0)
-                        };
-                        let res = if ok == 0 {
-                            Err(format!(
-                                "Output file GetOverlappedResult failed (Win32 error {})",
-                                unsafe { GetLastError() }
-                            ))
-                        } else if (written as usize) != op.buf.len() {
-                            Err("Output file short write".to_string())
-                        } else {
-                            Ok(())
-                        };
-                        free_events.push(op.event);
-                        st.pending_bytes = st.pending_bytes.saturating_sub(op.accounted_bytes);
-                        if op.is_joined {
-                            let mut jb = op.buf;
-                            jb.clear();
-                            if free_joined.len() < 4 {
-                                free_joined.push(jb);
-                            }
-                        } else {
-                            st.give_back(op.buf);
-                        }
-                        if let Err(e) = res {
-                            if st.err.is_none() {
-                                st.err = Some(e);
-                            }
-                            st.pending.clear();
-                            st.pending_bytes = 0;
-                            st.flush_done_gen = st.flush_req_gen;
-                        }
-                        cv_caller.notify_all();
-                    };
-
-                    let reap_one = |in_flight: &mut Vec<InFlightWrite>,
-                                    free_events: &mut Vec<Handle>,
-                                    free_joined: &mut Vec<Vec<u8>>,
-                                    wait_ms: Dword|
-                     -> bool {
-                        if in_flight.is_empty() {
-                            return false;
-                        }
-                        let mut evs = [null_mut(); ASYNC_WRITER_MAX_INFLIGHT];
-                        let n = in_flight.len();
-                        for (i, op) in in_flight.iter().enumerate() {
-                            evs[i] = op.event;
-                        }
-                        let rc = unsafe { WaitForMultipleObjects(n as Dword, evs.as_ptr(), 0, wait_ms) };
-                        if rc >= WAIT_OBJECT_0 && (rc - WAIT_OBJECT_0) < (n as Dword) {
-                            let idx = (rc - WAIT_OBJECT_0) as usize;
-                            let op = in_flight.swap_remove(idx);
-                            let mut st = mu.lock().unwrap();
-                            complete_op(op, free_events, free_joined, &mut st);
-                            return true;
-                        }
-                        if rc == WAIT_TIMEOUT {
-                            if wait_ms >= OUTPUT_IO_TIMEOUT_MS
-                                || in_flight
-                                    .iter()
-                                    .any(|op| op.submitted_at.elapsed().as_millis() >= OUTPUT_IO_TIMEOUT_MS as u128)
-                            {
-                                let ops = std::mem::take(in_flight);
-                                let mut st = mu.lock().unwrap();
-                                for mut op in ops {
-                                    unsafe {
-                                        let _ = CancelIoEx(h, op.ov.as_mut());
-                                        if WaitForSingleObject(op.event, 500) == WAIT_TIMEOUT {
-                                            timed_bg.store(true, Ordering::Release);
-                                            std::mem::forget(op.ov);
-                                            std::mem::forget(op.buf);
-                                        } else {
-                                            let mut dummy: Dword = 0;
-                                            let _ = GetOverlappedResult(h, op.ov.as_mut(), &mut dummy, 0);
-                                            free_events.push(op.event);
-                                        }
-                                    }
-                                }
-                                if st.err.is_none() {
-                                    st.err = Some(format!(
-                                        "Output file WriteFile timed out after {} ms",
-                                        OUTPUT_IO_TIMEOUT_MS
-                                    ));
-                                }
-                                st.pending.clear();
-                                st.pending_bytes = 0;
-                                st.flush_done_gen = st.flush_req_gen;
-                                cv_caller.notify_all();
-                                return true;
-                            }
-                            return false;
-                        }
-                        let ops = std::mem::take(in_flight);
-                        let mut st = mu.lock().unwrap();
-                        for op in ops {
-                            free_events.push(op.event);
-                        }
-                        if st.err.is_none() {
-                            st.err = Some(format!(
-                                "Output file WaitForMultipleObjects failed (Win32 error {})",
-                                unsafe { GetLastError() }
-                            ));
-                        }
-                        st.pending.clear();
-                        st.pending_bytes = 0;
-                        st.flush_done_gen = st.flush_req_gen;
-                        cv_caller.notify_all();
-                        true
-                    };
-
-                    loop {
-                        // First reap any already-completed overlapped writes without blocking.
-                        while reap_one(&mut in_flight, &mut free_events, &mut free_joined, 0) {}
-
-                        // If at max queue depth, block until one write completes.
-                        if in_flight.len() >= max_inflight {
-                            reap_one(
-                                &mut in_flight,
-                                &mut free_events,
-                                &mut free_joined,
-                                OUTPUT_IO_TIMEOUT_MS,
-                            );
-                            continue;
-                        }
-
-                        enum Action {
-                            Submit {
-                                off: u64,
-                                buf: Vec<u8>,
-                                is_joined: bool,
-                                accounted_bytes: usize,
-                            },
-                            DrainInFlight,
-                            PollInFlight,
-                            Exit,
-                        }
-
-                        let action = {
-                            let mut st = mu.lock().unwrap();
-                            loop {
-                                if st.err.is_some() {
-                                    st.pending.clear();
-                                    st.pending_bytes = 0;
-                                    st.flush_done_gen = st.flush_req_gen;
-                                    cv_caller.notify_all();
-                                    if !in_flight.is_empty() {
-                                        break Action::DrainInFlight;
-                                    }
-                                    if st.closing {
-                                        break Action::Exit;
-                                    }
-                                    st = cv_writer.wait(st).unwrap();
-                                    continue;
-                                }
-                                let flush_waiting = st.flush_done_gen < st.flush_req_gen;
-                                let ready_first = st.pending.keys().next().copied().is_some_and(|k| {
-                                    k <= next_off
-                                        || st.pending_bytes >= (st.room.cap_bytes / 4) * 3
-                                        || st.held_back > 0
-                                        || flush_waiting
-                                        || st.closing
-                                });
-                                if ready_first {
-                                    // Check if the head chunk overlaps any currently in-flight range.
-                                    let head_overlaps = st
-                                        .pending
-                                        .first_key_value()
-                                        .is_some_and(|(&k, b)| {
-                                            let end = k.saturating_add(b.len() as u64);
-                                            in_flight.iter().any(|op| k < op.end && end > op.off)
-                                        });
-                                    if head_overlaps {
-                                        break Action::DrainInFlight;
-                                    }
-                                    if let Some((off, buf)) = st.pending.pop_first() {
-                                        let mut end = off.saturating_add(buf.len() as u64);
-                                        let mut accounted = buf.capacity();
-                                        let join_bytes = st.room.stripe_bytes;
-                                        let mut single = Some(buf);
-                                        let mut join_buf: Option<Vec<u8>> = None;
-                                        loop {
-                                            let have = single
-                                                .as_ref()
-                                                .map_or_else(|| join_buf.as_ref().map_or(0, Vec::len), Vec::len);
-                                            let follows = st.pending.first_key_value().is_some_and(
-                                                |(&k, nb)| {
-                                                    let n_end = k.saturating_add(nb.len() as u64);
-                                                    k == end
-                                                        && have.saturating_add(nb.len())
-                                                            <= join_bytes
-                                                        && !in_flight
-                                                            .iter()
-                                                            .any(|op| k < op.end && n_end > op.off)
-                                                },
-                                            );
-                                            if !follows {
-                                                break;
-                                            }
-                                            if let Some(first) = single.take() {
-                                                let mut jb = free_joined
-                                                    .pop()
-                                                    .unwrap_or_else(|| Vec::with_capacity(join_bytes));
-                                                jb.clear();
-                                                jb.extend_from_slice(&first);
-                                                // What is joined counts until it is written, like
-                                                // a chunk that is written on its own.
-                                                st.pending_bytes = st
-                                                    .pending_bytes
-                                                    .saturating_sub(first.capacity() - first.len());
-                                                accounted = first.len();
-                                                st.give_back(first);
-                                                join_buf = Some(jb);
-                                            }
-                                            if let Some((_, next_buf)) = st.pending.pop_first() {
-                                                st.pending_bytes = st
-                                                    .pending_bytes
-                                                    .saturating_sub(next_buf.capacity() - next_buf.len());
-                                                accounted += next_buf.len();
-                                                join_buf.as_mut().unwrap().extend_from_slice(&next_buf);
-                                                end = end.saturating_add(next_buf.len() as u64);
-                                                st.give_back(next_buf);
-                                            }
-                                        }
-                                        if join_buf.is_some() {
-                                            cv_caller.notify_all();
-                                        }
-                                        let (sub_buf, is_joined) = match single {
-                                            Some(b) => (b, false),
-                                            None => (join_buf.unwrap(), true),
-                                        };
-                                        break Action::Submit {
-                                            off,
-                                            buf: sub_buf,
-                                            is_joined,
-                                            accounted_bytes: accounted,
-                                        };
-                                    }
-                                }
-                                if flush_waiting && st.pending.is_empty() {
-                                    if !in_flight.is_empty() {
-                                        break Action::DrainInFlight;
-                                    }
-                                    st.flush_done_gen = st.flush_req_gen;
-                                    cv_caller.notify_all();
-                                }
-                                if st.closing && st.pending.is_empty() {
-                                    if !in_flight.is_empty() {
-                                        break Action::DrainInFlight;
-                                    }
-                                    break Action::Exit;
-                                }
-                                if !in_flight.is_empty() {
-                                    break Action::PollInFlight;
-                                }
-                                st = cv_writer.wait(st).unwrap();
-                            }
-                        };
-
-                        match action {
-                            Action::Exit => break,
-                            Action::DrainInFlight => {
-                                reap_one(
-                                    &mut in_flight,
-                                    &mut free_events,
-                                    &mut free_joined,
-                                    OUTPUT_IO_TIMEOUT_MS,
-                                );
-                            }
-                            Action::PollInFlight => {
-                                reap_one(&mut in_flight, &mut free_events, &mut free_joined, 1);
-                            }
-                            Action::Submit {
-                                off,
-                                buf,
-                                is_joined,
-                                accounted_bytes,
-                            } => {
-                                next_off = next_off.max(off.saturating_add(buf.len() as u64));
-                                if free_events.is_empty() || buf.len() > 16 * 1024 * 1024 {
-                                    // Fallback synchronous path for oversized chunks or missing event.
-                                    let res = Self::write_raw_handle(h, &timed_bg, off, &buf);
-                                    let mut st = mu.lock().unwrap();
-                                    st.pending_bytes = st.pending_bytes.saturating_sub(accounted_bytes);
-                                    if is_joined {
-                                        let mut jb = buf;
-                                        jb.clear();
-                                        if free_joined.len() < 4 {
-                                            free_joined.push(jb);
-                                        }
-                                    } else {
-                                        st.give_back(buf);
-                                    }
-                                    if let Err(e) = res {
-                                        if st.err.is_none() {
-                                            st.err = Some(e);
-                                        }
-                                        st.pending.clear();
-                                        st.pending_bytes = 0;
-                                        st.flush_done_gen = st.flush_req_gen;
-                                    }
-                                    cv_caller.notify_all();
-                                    continue;
-                                }
-                                let ev = free_events.pop().unwrap();
-                                let mut ov = Box::new(Overlapped {
-                                    internal: 0,
-                                    internal_high: 0,
-                                    offset: (off & 0xFFFF_FFFF) as Dword,
-                                    offset_high: (off >> 32) as Dword,
-                                    h_event: ev,
-                                });
-                                let mut written: Dword = 0;
-                                let ok = unsafe {
-                                    let _ = ResetEvent(ev);
-                                    WriteFile(
-                                        h,
-                                        buf.as_ptr(),
-                                        buf.len() as Dword,
-                                        &mut written,
-                                        ov.as_mut(),
-                                    )
-                                };
-                                if ok != 0 {
-                                    // Completed synchronously without pending!
-                                    free_events.push(ev);
-                                    let mut st = mu.lock().unwrap();
-                                    st.pending_bytes = st.pending_bytes.saturating_sub(accounted_bytes);
-                                    if (written as usize) != buf.len() && st.err.is_none() {
-                                        st.err = Some("Output file short write".to_string());
-                                        st.pending.clear();
-                                        st.pending_bytes = 0;
-                                        st.flush_done_gen = st.flush_req_gen;
-                                    }
-                                    if is_joined {
-                                        let mut jb = buf;
-                                        jb.clear();
-                                        if free_joined.len() < 4 {
-                                            free_joined.push(jb);
-                                        }
-                                    } else {
-                                        st.give_back(buf);
-                                    }
-                                    cv_caller.notify_all();
-                                } else {
-                                    let err = unsafe { GetLastError() };
-                                    if err == ERROR_IO_PENDING {
-                                        let end = off.saturating_add(buf.len() as u64);
-                                        in_flight.push(InFlightWrite {
-                                            off,
-                                            end,
-                                            buf,
-                                            is_joined,
-                                            accounted_bytes,
-                                            ov,
-                                            event: ev,
-                                            submitted_at: std::time::Instant::now(),
-                                        });
-                                    } else {
-                                        free_events.push(ev);
-                                        let mut st = mu.lock().unwrap();
-                                        st.pending_bytes =
-                                            st.pending_bytes.saturating_sub(accounted_bytes);
-                                        if is_joined {
-                                            let mut jb = buf;
-                                            jb.clear();
-                                            if free_joined.len() < 4 {
-                                                free_joined.push(jb);
-                                            }
-                                        } else {
-                                            st.give_back(buf);
-                                        }
-                                        if st.err.is_none() {
-                                            st.err = Some(format!(
-                                                "Output file WriteFile failed (Win32 error {err})"
-                                            ));
-                                        }
-                                        st.pending.clear();
-                                        st.pending_bytes = 0;
-                                        st.flush_done_gen = st.flush_req_gen;
-                                        cv_caller.notify_all();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    for ev in free_events {
-                        unsafe {
-                            let _ = CloseHandle(ev);
-                        }
-                    }
-                })
-                .ok()
+                full_size
             };
-            th.map(|t| AsyncDigitWriter {
-                shared,
-                thread: Mutex::new(Some(t)),
-            })
+            let vdl = if no_buffering && !valid_data_set { 0 } else { u64::MAX };
+            let default_room = (usize::try_from(full_size / 4).unwrap_or(usize::MAX))
+                .clamp(256 * 1024, 64 * 1024 * 1024);
+            let file = Arc::new(DigitFile {
+                handle,
+                direct: no_buffering,
+                full_size,
+                aligned_full,
+                patience: OUTPUT_IO_TIMEOUT_SECS,
+                io_timed_out: AtomicBool::new(false),
+                state: Mutex::new(DigitState {
+                    room: default_room,
+                    vdl,
+                    ..DigitState::default()
+                }),
+                work: Condvar::new(),
+                done: Condvar::new(),
+            });
+            let bg = Arc::clone(&file);
+            let th = std::thread::Builder::new()
+                .name("supi-digits".to_string())
+                .spawn(move || bg.write_what_comes())
+                .ok();
+            th.map(|h| (file, Mutex::new(Some(h))))
         } else {
             None
         };
@@ -2718,659 +2709,8 @@ impl WinFileDigitSink {
             handle,
             full_size,
             dirty: AtomicBool::new(false),
-            io_timed_out,
-            async_writer,
-        }
-    }
-
-    fn read_aligned_sector(
-        h: Handle,
-        ev: Handle,
-        io_timed_out: &AtomicBool,
-        sector_off: u64,
-        dst: &mut AlignedDirectBuf,
-    ) -> Result<(), String> {
-        debug_assert!(sector_off.is_multiple_of(DIRECT_SECTOR_BYTES as u64));
-        debug_assert!(dst.cap >= DIRECT_SECTOR_BYTES);
-        unsafe {
-            let _ = ResetEvent(ev);
-            let mut ov = Box::new(Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: (sector_off & 0xFFFF_FFFF) as Dword,
-                offset_high: (sector_off >> 32) as Dword,
-                h_event: ev,
-            });
-            let mut got: Dword = 0;
-            let ok = ReadFile(h, dst.ptr, DIRECT_SECTOR_BYTES as Dword, &mut got, ov.as_mut());
-            if ok == 0 {
-                let err = GetLastError();
-                if err != ERROR_IO_PENDING {
-                    return Err(format!("Output file direct ReadFile failed (Win32 error {err})"));
-                }
-                let rc = WaitForSingleObject(ev, OUTPUT_IO_TIMEOUT_MS);
-                if rc == WAIT_TIMEOUT {
-                    let _ = CancelIoEx(h, ov.as_mut());
-                    if WaitForSingleObject(ev, 500) == WAIT_TIMEOUT {
-                        io_timed_out.store(true, Ordering::Release);
-                        std::mem::forget(ov);
-                    } else {
-                        let mut dummy: Dword = 0;
-                        let _ = GetOverlappedResult(h, ov.as_mut(), &mut dummy, 0);
-                    }
-                    return Err(format!(
-                        "Output file direct ReadFile timed out after {} ms",
-                        OUTPUT_IO_TIMEOUT_MS
-                    ));
-                }
-                if rc != WAIT_OBJECT_0 || GetOverlappedResult(h, ov.as_mut(), &mut got, 0) == 0 {
-                    return Err(format!(
-                        "Output file direct ReadFile GetOverlappedResult failed (Win32 error {})",
-                        GetLastError()
-                    ));
-                }
-            }
-            if (got as usize) < DIRECT_SECTOR_BYTES {
-                std::ptr::write_bytes(dst.ptr.add(got as usize), 0, DIRECT_SECTOR_BYTES - (got as usize));
-            }
-        }
-        Ok(())
-    }
-
-    fn write_aligned_sync(
-        h: Handle,
-        ev: Handle,
-        io_timed_out: &AtomicBool,
-        aligned_off: u64,
-        buf: &AlignedDirectBuf,
-        aligned_len: usize,
-    ) -> Result<(), String> {
-        debug_assert!(aligned_off.is_multiple_of(DIRECT_SECTOR_BYTES as u64));
-        debug_assert!(aligned_len.is_multiple_of(DIRECT_SECTOR_BYTES) && aligned_len <= buf.cap);
-        unsafe {
-            let _ = ResetEvent(ev);
-            let mut ov = Box::new(Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: (aligned_off & 0xFFFF_FFFF) as Dword,
-                offset_high: (aligned_off >> 32) as Dword,
-                h_event: ev,
-            });
-            let mut written: Dword = 0;
-            let ok = WriteFile(h, buf.ptr, aligned_len as Dword, &mut written, ov.as_mut());
-            if ok == 0 {
-                let err = GetLastError();
-                if err != ERROR_IO_PENDING {
-                    return Err(format!("Output file direct WriteFile failed (Win32 error {err})"));
-                }
-                let rc = WaitForSingleObject(ev, OUTPUT_IO_TIMEOUT_MS);
-                if rc == WAIT_TIMEOUT {
-                    let _ = CancelIoEx(h, ov.as_mut());
-                    if WaitForSingleObject(ev, 500) == WAIT_TIMEOUT {
-                        io_timed_out.store(true, Ordering::Release);
-                        std::mem::forget(ov);
-                    } else {
-                        let mut dummy: Dword = 0;
-                        let _ = GetOverlappedResult(h, ov.as_mut(), &mut dummy, 0);
-                    }
-                    return Err(format!(
-                        "Output file direct WriteFile timed out after {} ms",
-                        OUTPUT_IO_TIMEOUT_MS
-                    ));
-                }
-                if rc != WAIT_OBJECT_0 || GetOverlappedResult(h, ov.as_mut(), &mut written, 0) == 0 {
-                    return Err(format!(
-                        "Output file direct GetOverlappedResult failed (Win32 error {})",
-                        GetLastError()
-                    ));
-                }
-            }
-            if (written as usize) != aligned_len {
-                return Err("Output file direct short write".to_string());
-            }
-        }
-        Ok(())
-    }
-
-    fn run_direct_writer(
-        h: Handle,
-        full_size: u64,
-        shared_bg: &Arc<(Mutex<AsyncWriterState>, Condvar, Condvar)>,
-        timed_bg: &Arc<AtomicBool>,
-    ) {
-        let (mu, cv_writer, cv_caller) = &**shared_bg;
-        let aligned_full = (full_size + (DIRECT_SECTOR_BYTES as u64) - 1) & !((DIRECT_SECTOR_BYTES as u64) - 1);
-
-        struct DirectInFlight {
-            buf: AlignedDirectBuf,
-            aligned_len: usize,
-            ov: Box<Overlapped>,
-            event: Handle,
-            submitted_at: std::time::Instant,
-        }
-
-        let mut free_events: Vec<Handle> = Vec::with_capacity(DIRECT_MAX_INFLIGHT + 1);
-        for _ in 0..(DIRECT_MAX_INFLIGHT + 1) {
-            let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
-            if !ev.is_null() {
-                free_events.push(ev);
-            }
-        }
-        let sync_ev = free_events.pop().unwrap_or(null_mut());
-        let max_inflight = free_events.len().min(DIRECT_MAX_INFLIGHT).max(1);
-        let mut stripes = Stripes {
-            bytes: DIRECT_STRIPE_BYTES,
-            made: 0,
-            free: Vec::with_capacity(max_inflight + 1),
-        };
-        let mut stage = AlignedDirectBuf::NONE;
-        let mut sec_buf = AlignedDirectBuf::new(DIRECT_SECTOR_BYTES).unwrap();
-        let mut in_flight: Vec<DirectInFlight> = Vec::with_capacity(max_inflight);
-        let mut stream_off: u64 = 0;
-        let mut file_truncated = false;
-
-        let fail_all = |e: String| {
-            let mut st = mu.lock().unwrap();
-            if st.err.is_none() {
-                st.err = Some(e);
-            }
-            st.pending.clear();
-            st.pending_bytes = 0;
-            st.flush_done_gen = st.flush_req_gen;
-            cv_caller.notify_all();
-        };
-
-        let reap_one = |in_flight: &mut Vec<DirectInFlight>,
-                        free_events: &mut Vec<Handle>,
-                        stripes: &mut Stripes,
-                        wait_ms: Dword|
-         -> Result<bool, String> {
-            if in_flight.is_empty() {
-                return Ok(false);
-            }
-            let mut evs = [null_mut(); DIRECT_MAX_INFLIGHT];
-            let n = in_flight.len();
-            for (i, op) in in_flight.iter().enumerate() {
-                evs[i] = op.event;
-            }
-            let rc = unsafe { WaitForMultipleObjects(n as Dword, evs.as_ptr(), 0, wait_ms) };
-            if rc >= WAIT_OBJECT_0 && (rc - WAIT_OBJECT_0) < (n as Dword) {
-                let idx = (rc - WAIT_OBJECT_0) as usize;
-                let mut op = in_flight.swap_remove(idx);
-                let mut written: Dword = 0;
-                let ok = unsafe { GetOverlappedResult(h, op.ov.as_mut(), &mut written, 0) };
-                free_events.push(op.event);
-                op.buf.len = 0;
-                stripes.free.push(op.buf);
-                if ok == 0 {
-                    return Err(format!(
-                        "Output file direct GetOverlappedResult failed (Win32 error {})",
-                        unsafe { GetLastError() }
-                    ));
-                }
-                if (written as usize) != op.aligned_len {
-                    return Err("Output file direct short write".to_string());
-                }
-                return Ok(true);
-            }
-            if rc == WAIT_TIMEOUT {
-                if wait_ms >= OUTPUT_IO_TIMEOUT_MS
-                    || in_flight
-                        .iter()
-                        .any(|op| op.submitted_at.elapsed().as_millis() >= OUTPUT_IO_TIMEOUT_MS as u128)
-                {
-                    let ops = std::mem::take(in_flight);
-                    for mut op in ops {
-                        unsafe {
-                            let _ = CancelIoEx(h, op.ov.as_mut());
-                            if WaitForSingleObject(op.event, 500) == WAIT_TIMEOUT {
-                                timed_bg.store(true, Ordering::Release);
-                                std::mem::forget(op.ov);
-                                std::mem::forget(op.buf);
-                            } else {
-                                let mut dummy: Dword = 0;
-                                let _ = GetOverlappedResult(h, op.ov.as_mut(), &mut dummy, 0);
-                                free_events.push(op.event);
-                                op.buf.len = 0;
-                                stripes.free.push(op.buf);
-                            }
-                        }
-                    }
-                    return Err(format!(
-                        "Output file direct WriteFile timed out after {} ms",
-                        OUTPUT_IO_TIMEOUT_MS
-                    ));
-                }
-                return Ok(false);
-            }
-            let ops = std::mem::take(in_flight);
-            for mut op in ops {
-                free_events.push(op.event);
-                op.buf.len = 0;
-                stripes.free.push(op.buf);
-            }
-            Err(format!(
-                "Output file direct WaitForMultipleObjects failed (Win32 error {})",
-                unsafe { GetLastError() }
-            ))
-        };
-
-        let drain_all = |in_flight: &mut Vec<DirectInFlight>,
-                         free_events: &mut Vec<Handle>,
-                         stripes: &mut Stripes|
-         -> Result<(), String> {
-            while !in_flight.is_empty() {
-                reap_one(in_flight, free_events, stripes, OUTPUT_IO_TIMEOUT_MS)?;
-            }
-            Ok(())
-        };
-
-        let ensure_aligned_eof = |file_truncated: &mut bool| -> Result<(), String> {
-            if *file_truncated && aligned_full > full_size {
-                unsafe {
-                    if SetFilePointerEx(h, aligned_full as i64, null_mut(), 0) == 0
-                        || SetEndOfFile(h) == 0
-                    {
-                        return Err(format!(
-                            "Output file direct re-extend failed (Win32 error {})",
-                            GetLastError()
-                        ));
-                    }
-                }
-                *file_truncated = false;
-            }
-            Ok(())
-        };
-
-        let submit_full_stripe = |buf: AlignedDirectBuf,
-                                  off: u64,
-                                  in_flight: &mut Vec<DirectInFlight>,
-                                  free_events: &mut Vec<Handle>,
-                                  stripes: &mut Stripes,
-                                  file_truncated: &mut bool|
-         -> Result<(), String> {
-            ensure_aligned_eof(file_truncated)?;
-            while in_flight.len() >= max_inflight || free_events.is_empty() {
-                reap_one(in_flight, free_events, stripes, OUTPUT_IO_TIMEOUT_MS)?;
-            }
-            let aligned_len = buf.len;
-            debug_assert!(off.is_multiple_of(DIRECT_SECTOR_BYTES as u64));
-            debug_assert!(aligned_len.is_multiple_of(DIRECT_SECTOR_BYTES));
-            let ev = free_events.pop().unwrap();
-            let mut ov = Box::new(Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: (off & 0xFFFF_FFFF) as Dword,
-                offset_high: (off >> 32) as Dword,
-                h_event: ev,
-            });
-            let mut written: Dword = 0;
-            let ok = unsafe {
-                let _ = ResetEvent(ev);
-                WriteFile(h, buf.ptr, aligned_len as Dword, &mut written, ov.as_mut())
-            };
-            if ok != 0 {
-                free_events.push(ev);
-                let mut b = buf;
-                b.len = 0;
-                stripes.free.push(b);
-                if (written as usize) != aligned_len {
-                    return Err("Output file direct short write".to_string());
-                }
-                return Ok(());
-            }
-            let err = unsafe { GetLastError() };
-            if err == ERROR_IO_PENDING {
-                in_flight.push(DirectInFlight {
-                    buf,
-                    aligned_len,
-                    ov,
-                    event: ev,
-                    submitted_at: std::time::Instant::now(),
-                });
-                Ok(())
-            } else {
-                free_events.push(ev);
-                let mut b = buf;
-                b.len = 0;
-                stripes.free.push(b);
-                Err(format!("Output file direct WriteFile failed (Win32 error {err})"))
-            }
-        };
-
-        let flush_stage = |stage: &mut AlignedDirectBuf,
-                           stream_off: &mut u64,
-                           in_flight: &mut Vec<DirectInFlight>,
-                           free_events: &mut Vec<Handle>,
-                           stripes: &mut Stripes,
-                           sec_buf: &mut AlignedDirectBuf,
-                           file_truncated: &mut bool|
-         -> Result<(), String> {
-            drain_all(in_flight, free_events, stripes)?;
-            if stage.len == 0 {
-                return Ok(());
-            }
-            ensure_aligned_eof(file_truncated)?;
-            let cur_len = stage.len;
-            let padded = (cur_len + DIRECT_SECTOR_BYTES - 1) & !(DIRECT_SECTOR_BYTES - 1);
-            let tail_rem = cur_len & (DIRECT_SECTOR_BYTES - 1);
-            if padded > cur_len {
-                let end_byte = *stream_off + (cur_len as u64);
-                if end_byte < full_size {
-                    let last_sec_off = *stream_off + ((padded - DIRECT_SECTOR_BYTES) as u64);
-                    Self::read_aligned_sector(h, sync_ev, timed_bg, last_sec_off, sec_buf)?;
-                    let dst = stage.as_mut_full();
-                    let src = unsafe { std::slice::from_raw_parts(sec_buf.ptr, DIRECT_SECTOR_BYTES) };
-                    dst[cur_len..padded].copy_from_slice(&src[tail_rem..DIRECT_SECTOR_BYTES]);
-                } else {
-                    stage.as_mut_full()[cur_len..padded].fill(0);
-                }
-            }
-            Self::write_aligned_sync(h, sync_ev, timed_bg, *stream_off, stage, padded)?;
-            if tail_rem == 0 {
-                *stream_off += padded as u64;
-                stage.len = 0;
-            } else {
-                let keep_start = padded - DIRECT_SECTOR_BYTES;
-                unsafe {
-                    std::ptr::copy(stage.ptr.add(keep_start), stage.ptr, tail_rem);
-                }
-                *stream_off += keep_start as u64;
-                stage.len = tail_rem;
-            }
-            Ok(())
-        };
-
-        let write_unaligned_rmw = |off: u64,
-                                   data: &[u8],
-                                   stage: &mut AlignedDirectBuf,
-                                   stream_off: &mut u64,
-                                   in_flight: &mut Vec<DirectInFlight>,
-                                   free_events: &mut Vec<Handle>,
-                                   stripes: &mut Stripes,
-                                   sec_buf: &mut AlignedDirectBuf,
-                                   file_truncated: &mut bool|
-         -> Result<(), String> {
-            flush_stage(stage, stream_off, in_flight, free_events, stripes, sec_buf, file_truncated)?;
-            ensure_aligned_eof(file_truncated)?;
-            // If this write overlaps the retained partial tail in `stage`, clear `stage` so it
-            // cannot later write stale bytes over what we are about to commit.
-            if stage.len > 0 {
-                let st_end = *stream_off + (stage.len as u64);
-                let data_end = off + (data.len() as u64);
-                if off < st_end && data_end > *stream_off {
-                    stage.len = 0;
-                }
-            }
-            let mut rmw = stripes
-                .take()
-                .ok_or_else(|| "OOM allocating direct RMW buffer".to_string())?;
-            let sec_mask = (DIRECT_SECTOR_BYTES as u64) - 1;
-            let mut pos = 0usize;
-            while pos < data.len() {
-                let cur_off = off + (pos as u64);
-                let a_start = cur_off & !sec_mask;
-                let lead = (cur_off - a_start) as usize;
-                let max_data = (rmw.cap - lead).min(data.len() - pos);
-                let cur_end = cur_off + (max_data as u64);
-                let a_end = (cur_end + sec_mask) & !sec_mask;
-                let a_len = (a_end - a_start) as usize;
-                if lead > 0 {
-                    Self::read_aligned_sector(h, sync_ev, timed_bg, a_start, sec_buf)?;
-                    let src = unsafe { std::slice::from_raw_parts(sec_buf.ptr, DIRECT_SECTOR_BYTES) };
-                    rmw.as_mut_full()[..lead].copy_from_slice(&src[..lead]);
-                }
-                let trail_off = lead + max_data;
-                if trail_off < a_len {
-                    if cur_end < full_size {
-                        let last_sec_off = a_end - (DIRECT_SECTOR_BYTES as u64);
-                        Self::read_aligned_sector(h, sync_ev, timed_bg, last_sec_off, sec_buf)?;
-                        let src = unsafe { std::slice::from_raw_parts(sec_buf.ptr, DIRECT_SECTOR_BYTES) };
-                        let rem_in_sec = trail_off & (DIRECT_SECTOR_BYTES - 1);
-                        rmw.as_mut_full()[trail_off..a_len]
-                            .copy_from_slice(&src[rem_in_sec..DIRECT_SECTOR_BYTES]);
-                    } else {
-                        rmw.as_mut_full()[trail_off..a_len].fill(0);
-                    }
-                }
-                rmw.as_mut_full()[lead..(lead + max_data)]
-                    .copy_from_slice(&data[pos..(pos + max_data)]);
-                Self::write_aligned_sync(h, sync_ev, timed_bg, a_start, &rmw, a_len)?;
-                pos += max_data;
-            }
-            rmw.len = 0;
-            stripes.free.push(rmw);
-            Ok(())
-        };
-
-        let mut prev_done_buf: Option<Vec<u8>> = None;
-        loop {
-            loop {
-                match reap_one(&mut in_flight, &mut free_events, &mut stripes, 0) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        fail_all(e);
-                        break;
-                    }
-                }
-            }
-
-            enum DirectAction {
-                Contiguous(u64, Vec<u8>),
-                Unaligned(u64, Vec<u8>),
-                Flush,
-                Exit,
-            }
-
-            let action = {
-                let mut st = mu.lock().unwrap();
-                if let Some(b) = prev_done_buf.take() {
-                    st.give_back(b);
-                }
-                loop {
-                    if st.err.is_some() {
-                        st.pending.clear();
-                        st.pending_bytes = 0;
-                        st.flush_done_gen = st.flush_req_gen;
-                        cv_caller.notify_all();
-                        if st.closing {
-                            break DirectAction::Exit;
-                        }
-                        st = cv_writer.wait(st).unwrap();
-                        continue;
-                    }
-                    let want_off = stream_off + (stage.len as u64);
-                    let flush_waiting = st.flush_done_gen < st.flush_req_gen;
-                    if let Some((&k, _)) = st.pending.first_key_value() {
-                        if k == want_off {
-                            let (off, buf) = st.pending.pop_first().unwrap();
-                            st.pending_bytes = st.pending_bytes.saturating_sub(buf.capacity());
-                            cv_caller.notify_all();
-                            break DirectAction::Contiguous(off, buf);
-                        }
-                        if k < want_off
-                            || st.pending_bytes >= (st.room.cap_bytes / 4) * 3
-                            || st.held_back > 0
-                            || flush_waiting
-                            || st.closing
-                        {
-                            let (off, buf) = st.pending.pop_first().unwrap();
-                            st.pending_bytes = st.pending_bytes.saturating_sub(buf.capacity());
-                            cv_caller.notify_all();
-                            break DirectAction::Unaligned(off, buf);
-                        }
-                    }
-                    if flush_waiting && st.pending.is_empty() {
-                        break DirectAction::Flush;
-                    }
-                    if st.closing && st.pending.is_empty() {
-                        break DirectAction::Exit;
-                    }
-                    if stage.cap == 0 {
-                        stripes.bytes = st.room.stripe_bytes;
-                    }
-                    st = cv_writer.wait(st).unwrap();
-                }
-            };
-            if stage.cap == 0
-                && matches!(
-                    action,
-                    DirectAction::Contiguous(..) | DirectAction::Unaligned(..)
-                )
-            {
-                match stripes.take() {
-                    Some(b) => stage = b,
-                    None => {
-                        fail_all("Failed to allocate direct output staging buffer".to_string());
-                        continue;
-                    }
-                }
-            }
-
-            match action {
-                DirectAction::Contiguous(_off, buf) => {
-                    let mut pos = 0usize;
-                    let mut res = Ok(());
-                    while pos < buf.len() {
-                        let dst_off = stage.len;
-                        let space = stage.cap - dst_off;
-                        let take = space.min(buf.len() - pos);
-                        stage.as_mut_full()[dst_off..(dst_off + take)]
-                            .copy_from_slice(&buf[pos..(pos + take)]);
-                        stage.len = dst_off + take;
-                        pos += take;
-                        if stage.len == stage.cap {
-                            let next_stage = loop {
-                                if let Some(b) = stripes.take() {
-                                    break b;
-                                }
-                                if in_flight.is_empty() {
-                                    res = Err("Failed to allocate direct output buffer".to_string());
-                                    break AlignedDirectBuf::NONE;
-                                }
-                                if let Err(e) = reap_one(
-                                    &mut in_flight,
-                                    &mut free_events,
-                                    &mut stripes,
-                                    OUTPUT_IO_TIMEOUT_MS,
-                                ) {
-                                    res = Err(e);
-                                    break AlignedDirectBuf::NONE;
-                                }
-                            };
-                            if res.is_err() {
-                                break;
-                            }
-                            let full_buf = std::mem::replace(&mut stage, next_stage);
-                            let write_off = stream_off;
-                            stream_off += full_buf.len as u64;
-                            if let Err(e) = submit_full_stripe(
-                                full_buf,
-                                write_off,
-                                &mut in_flight,
-                                &mut free_events,
-                                &mut stripes,
-                                &mut file_truncated,
-                            ) {
-                                res = Err(e);
-                                break;
-                            }
-                        }
-                    }
-                    prev_done_buf = Some(buf);
-                    if let Err(e) = res {
-                        fail_all(e);
-                    }
-                }
-                DirectAction::Unaligned(off, buf) => {
-                    let res = write_unaligned_rmw(
-                        off,
-                        &buf,
-                        &mut stage,
-                        &mut stream_off,
-                        &mut in_flight,
-                        &mut free_events,
-                        &mut stripes,
-                        &mut sec_buf,
-                        &mut file_truncated,
-                    );
-                    prev_done_buf = Some(buf);
-                    if let Err(e) = res {
-                        fail_all(e);
-                    }
-                }
-                DirectAction::Flush => {
-                    let mut res = flush_stage(
-                        &mut stage,
-                        &mut stream_off,
-                        &mut in_flight,
-                        &mut free_events,
-                        &mut stripes,
-                        &mut sec_buf,
-                        &mut file_truncated,
-                    );
-                    if res.is_ok() && !file_truncated && aligned_full > full_size {
-                        unsafe {
-                            if SetFilePointerEx(h, full_size as i64, null_mut(), 0) == 0
-                                || SetEndOfFile(h) == 0
-                            {
-                                res = Err(format!(
-                                    "Output file SetEndOfFile({}) failed (Win32 error {})",
-                                    full_size,
-                                    GetLastError()
-                                ));
-                            } else {
-                                file_truncated = true;
-                            }
-                        }
-                    }
-                    match res {
-                        Ok(()) => {
-                            let mut st = mu.lock().unwrap();
-                            if st.pending.is_empty() {
-                                st.flush_done_gen = st.flush_req_gen;
-                                cv_caller.notify_all();
-                            }
-                        }
-                        Err(e) => fail_all(e),
-                    }
-                }
-                DirectAction::Exit => {
-                    let _ = flush_stage(
-                        &mut stage,
-                        &mut stream_off,
-                        &mut in_flight,
-                        &mut free_events,
-                        &mut stripes,
-                        &mut sec_buf,
-                        &mut file_truncated,
-                    );
-                    if !file_truncated && aligned_full > full_size {
-                        unsafe {
-                            if SetFilePointerEx(h, full_size as i64, null_mut(), 0) != 0 {
-                                let _ = SetEndOfFile(h);
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        if let Some(b) = prev_done_buf.take() {
-            let mut st = mu.lock().unwrap();
-            st.give_back(b);
-        }
-        for ev in free_events {
-            unsafe {
-                let _ = CloseHandle(ev);
-            }
-        }
-        if !sync_ev.is_null() {
-            unsafe {
-                let _ = CloseHandle(sync_ev);
-            }
+            io_timed_out: AtomicBool::new(false),
+            async_file,
         }
     }
 
@@ -3454,65 +2794,27 @@ impl WinFileDigitSink {
         }
         Ok(())
     }
-
-    fn drain_async(&self) -> Result<(), String> {
-        let Some(ref aw) = self.async_writer else {
-            return Ok(());
-        };
-        let (mu, cv_writer, cv_caller) = &*aw.shared;
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_millis(OUTPUT_IO_TIMEOUT_MS as u64);
-        let mut st = mu.lock().unwrap();
-        if let Some(ref e) = st.err {
-            return Err(e.clone());
-        }
-        st.flush_req_gen = st.flush_req_gen.wrapping_add(1);
-        let target_gen = st.flush_req_gen;
-        cv_writer.notify_one();
-        while st.flush_done_gen < target_gen && st.err.is_none() {
-            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                self.io_timed_out.store(true, Ordering::Release);
-                return Err(format!(
-                    "Output file async write drain timed out after {} ms",
-                    OUTPUT_IO_TIMEOUT_MS
-                ));
-            };
-            let (new_st, tr) = cv_caller.wait_timeout(st, rem).unwrap();
-            st = new_st;
-            if tr.timed_out() && st.flush_done_gen < target_gen && st.err.is_none() {
-                self.io_timed_out.store(true, Ordering::Release);
-                return Err(format!(
-                    "Output file async write drain timed out after {} ms",
-                    OUTPUT_IO_TIMEOUT_MS
-                ));
-            }
-        }
-        if let Some(ref e) = st.err {
-            return Err(e.clone());
-        }
-        Ok(())
-    }
 }
 
 impl Drop for WinFileDigitSink {
     fn drop(&mut self) {
-        if let Some(ref aw) = self.async_writer {
-            let (mu, cv_writer, _) = &*aw.shared;
+        let mut timed_out = self.io_timed_out.load(Ordering::Acquire);
+        if let Some((ref file, ref th_mu)) = self.async_file {
+            let _ = self.flush();
             {
-                let mut st = mu.lock().unwrap();
+                let mut st = file.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.closing = true;
-                cv_writer.notify_one();
+                file.work.notify_one();
             }
-            if !self.io_timed_out.load(Ordering::Acquire)
-                && let Some(th) = aw.thread.lock().unwrap().take()
+            timed_out |= file.io_timed_out.load(Ordering::Acquire);
+            if !timed_out
+                && let Some(th) = th_mu.lock().unwrap().take()
             {
                 let _ = th.join();
             }
+            timed_out |= file.io_timed_out.load(Ordering::Acquire);
         }
-        if !self.io_timed_out.load(Ordering::Acquire)
-            && self.handle != INVALID_HANDLE_VALUE
-            && !self.handle.is_null()
-        {
+        if !timed_out && self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
             unsafe {
                 let _ = CloseHandle(self.handle);
             }
@@ -3533,13 +2835,19 @@ impl DigitSink for WinFileDigitSink {
                 self.full_size
             ));
         }
-        if let Some(ref aw) = self.async_writer {
-            let mut at = 0usize;
-            while at < bytes.len() {
-                at += aw.queue(file_offset + (at as u64), &bytes[at..])?;
+        if let Some((ref file, _)) = self.async_file {
+            let to_block =
+                (file_offset.next_multiple_of(DIGIT_BLOCK as u64) - file_offset) as usize;
+            let (head, rest) = bytes.split_at(to_block.min(bytes.len()));
+            let (blocks, tail) = rest.as_chunks::<DIGIT_BLOCK>();
+            file.keep(file_offset, head)?;
+            let mut at = file_offset + head.len() as u64;
+            let most = (file.state()?.room / 4 / DIGIT_BLOCK).max(1);
+            for chunk in blocks.chunks(most) {
+                file.pass_on(at, chunk)?;
+                at += size_of_val(chunk) as u64;
             }
-            self.dirty.store(true, Ordering::Release);
-            return Ok(());
+            return file.keep(at, tail);
         }
         Self::write_raw_handle(self.handle, &self.io_timed_out, file_offset, bytes)?;
         self.dirty.store(true, Ordering::Release);
@@ -3547,19 +2855,45 @@ impl DigitSink for WinFileDigitSink {
     }
 
     fn hold_at_most(&self, bytes: u64) {
-        if let Some(ref aw) = self.async_writer {
-            let room = usize::try_from(bytes).unwrap_or(usize::MAX);
-            aw.shared.0.lock().unwrap().room = WriterRoom::within(room, self.full_size);
+        const LEAST: u64 = 256 * 1024;
+        if let Some((ref file, _)) = self.async_file {
+            let share = (bytes / 2).max(LEAST);
+            let mut st = file.state.lock().unwrap();
+            st.room = usize::try_from(share).unwrap_or(usize::MAX);
+            st.trim_spare(false);
+            file.work.notify_one();
         }
     }
 
     fn flush(&self) -> Result<(), String> {
-        self.drain_async()?;
+        if let Some((ref file, _)) = self.async_file {
+            let mut st = file.state()?;
+            while st.held > 0 {
+                st.waiting_callers += 1;
+                file.work.notify_one();
+                match file.wait(st) {
+                    Ok(mut next) => {
+                        next.waiting_callers -= 1;
+                        st = next;
+                    }
+                    Err(e) => {
+                        file.state.lock().unwrap().waiting_callers -= 1;
+                        return Err(e);
+                    }
+                }
+            }
+            if std::mem::take(&mut st.dirty) {
+                st.flush = true;
+                file.work.notify_one();
+            }
+            while st.flush {
+                st = file.wait(st)?;
+            }
+            return Ok(());
+        }
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        // `FlushFileBuffers` is synchronous in Win32; run it under a bounded deadline so a hung
-        // output device cannot block indefinitely and instead escalates to Rung 4 (Section 11).
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), Dword>>(1);
         let h_usize = self.handle as usize;
         let _ = std::thread::Builder::new()
@@ -3692,8 +3026,13 @@ impl OutputSinkFactory for WinOutputSinkFactory {
                     err
                 ));
             }
-            let _ = SetFileValidData(h, alloc_bytes as i64);
-            Ok(Box::new(WinFileDigitSink::new_sink_ext(h, full_size_bytes, no_buffering)))
+            let valid_data_set = SetFileValidData(h, alloc_bytes as i64) != 0;
+            Ok(Box::new(WinFileDigitSink::new_sink_ext(
+                h,
+                full_size_bytes,
+                no_buffering,
+                valid_data_set,
+            )))
         }
     }
 
@@ -3928,18 +3267,50 @@ mod tests {
         digit_writer_keeps_its_bound(Some(6 * 1024 * 1024));
     }
 
-    /// All that the writer may hold together stays within the room it is given.
+    /// All that the writer may hold together stays within the room it is given, and errors or
+    /// stalls propagate to every subsequent caller.
     #[test]
     fn digit_writer_shares_out_no_more_than_its_room() {
-        const MIB: usize = 1024 * 1024;
-        for room in [3 * MIB, 5 * MIB, 25 * MIB / 4, 16 * MIB, 100 * MIB, 4096 * MIB] {
-            for full in [1u64 << 24, 1 << 30, 1 << 40] {
-                let r = WriterRoom::within(room, full);
-                let waiting = r.cap_bytes + r.cap_bytes / 2 + r.cap_bytes / 4;
-                let stripes = (DIRECT_MAX_INFLIGHT + 1) * r.stripe_bytes;
-                assert!(waiting + stripes <= room, "{r:?} in {room} bytes");
-                assert!(r.stripe_bytes.is_power_of_two() && r.stripe_bytes % DIRECT_SECTOR_BYTES == 0);
-            }
+        const MIB: u64 = 1024 * 1024;
+        let path = std::env::temp_dir().join(format!("supi_win_room_{}.bin", std::process::id()));
+        let factory = WinOutputSinkFactory::new(&path);
+        let sink = factory.create_full_size(ASYNC_WRITER_MIN_FILE_BYTES).expect("create");
+        for bytes in [0, 256 * 1024, 3 * MIB, 16 * MIB, 100 * MIB, 4096 * MIB] {
+            sink.hold_at_most(bytes);
+        }
+        drop(sink);
+        let _ = std::fs::remove_file(&path);
+
+        // Verify sticky timeout error and MiB-scaled patience on a stalled writer state.
+        for (under_way, secs) in [(0..0, 1), (0..(1 << 20), 2)] {
+            let file = Arc::new(DigitFile {
+                handle: INVALID_HANDLE_VALUE,
+                direct: false,
+                full_size: ASYNC_WRITER_MIN_FILE_BYTES,
+                aligned_full: ASYNC_WRITER_MIN_FILE_BYTES,
+                patience: 1,
+                io_timed_out: AtomicBool::new(false),
+                state: Mutex::new(DigitState {
+                    room: 256 * 1024,
+                    held: DIGIT_BLOCK,
+                    under_way,
+                    vdl: u64::MAX,
+                    ..DigitState::default()
+                }),
+                work: Condvar::new(),
+                done: Condvar::new(),
+            });
+            let sink = WinFileDigitSink {
+                handle: INVALID_HANDLE_VALUE,
+                full_size: ASYNC_WRITER_MIN_FILE_BYTES,
+                dirty: AtomicBool::new(false),
+                io_timed_out: AtomicBool::new(false),
+                async_file: Some((file, Mutex::new(None))),
+            };
+            let e = sink.flush().unwrap_err();
+            assert!(e.contains(&format!("timed out after {secs}s")), "{e}");
+            assert_eq!(sink.write_at(0, b"1"), Err(e.clone()));
+            assert_eq!(sink.flush(), Err(e));
         }
     }
 
@@ -3964,14 +3335,13 @@ mod tests {
             h
         };
         let sink = WinFileDigitSink::new_sink(handle, FULL as u64);
-        let writer = sink.async_writer.as_ref().expect("a file of this size has the writer");
+        let (file, _) = sink.async_file.as_ref().expect("a file of this size has the writer");
         if let Some(bytes) = hold {
             sink.hold_at_most(bytes);
         }
-        let cap = writer.shared.0.lock().unwrap().room.cap_bytes;
-        match hold {
-            Some(bytes) => assert!(cap < bytes as usize),
-            None => assert_eq!(cap, ASYNC_WRITER_CAP_MIN_BYTES),
+        let cap = file.state.lock().unwrap().room;
+        if let Some(bytes) = hold {
+            assert!(cap <= (bytes as usize).max(256 * 1024));
         }
 
         let expect: Vec<u8> = (0..FULL).map(|i| (i.wrapping_mul(31) ^ (i >> 13)) as u8).collect();
@@ -3990,32 +3360,25 @@ mod tests {
         // that the file begins with comes last and the writer has to take chunks out of order.
         std::thread::scope(|scope| {
             for c in 0..CALLERS {
-                let (sink, chunks, expect, shared) = (&sink, &chunks, &expect, &writer.shared);
+                let (sink, chunks, expect, file) = (&sink, &chunks, &expect, file);
                 scope.spawn(move || {
                     for &(off, len) in chunks.iter().rev().skip(c).step_by(CALLERS) {
                         sink.write_at(off as u64, &expect[off..off + len]).expect("write a chunk");
-                        let st = shared.0.lock().unwrap();
+                        let st = file.state.lock().unwrap();
+                        let total = st.held + st.spare_bytes;
                         assert!(
-                            st.pending_bytes <= cap + CALLERS * max_chunk,
-                            "{} bytes of buffers wait under a bound of {cap}",
-                            st.pending_bytes
+                            total <= cap.max(max_chunk),
+                            "{total} bytes held under a bound of {cap}"
                         );
-                        assert!(
-                            st.pool_bytes <= cap / 2,
-                            "{} bytes of free buffers are kept under a bound of {}",
-                            st.pool_bytes,
-                            cap / 2
-                        );
-                        assert!(st.pool.iter().all(|b| b.capacity() <= max_chunk));
                     }
                 });
             }
         });
         sink.flush().expect("flush the file");
         {
-            let st = writer.shared.0.lock().unwrap();
-            assert_eq!(st.pending_bytes, 0, "nothing waits after a flush");
-            assert!(st.pool_bytes <= cap / 2);
+            let st = file.state.lock().unwrap();
+            assert_eq!(st.held, 0, "nothing waits after a flush");
+            assert_eq!(st.spare_bytes, 0, "spares freed after a flush");
         }
         drop(sink);
         let written = std::fs::read(&path).expect("read the file back");
@@ -4109,9 +3472,16 @@ mod tests {
                     at += len;
                     k += 1;
                 }
-                for &(off, len) in chunks.iter().rev() {
+                let mid = chunks.len() / 2;
+                for &(off, len) in chunks[mid..].iter().rev() {
                     sink.write_at(off as u64, &expect[off..off + len])
-                        .expect("write reverse chunk");
+                        .expect("write reverse chunk (first half)");
+                }
+                // Mid-run flush exercises partial-sector RMW and subsequent EOF re-extension.
+                sink.flush().expect("mid-run flush direct file");
+                for &(off, len) in chunks[..mid].iter().rev() {
+                    sink.write_at(off as u64, &expect[off..off + len])
+                        .expect("write reverse chunk (second half)");
                 }
             }
             sink.flush().expect("flush direct file");
