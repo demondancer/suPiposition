@@ -486,23 +486,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// Files written as `== <path>` lines, each followed by the file's text.
-    fn files_of(dump: &str) -> HashMap<String, String> {
-        let mut files: HashMap<String, String> = HashMap::new();
-        let mut cur: Option<String> = None;
-        for line in dump.lines() {
-            if let Some(path) = line.strip_prefix("== ") {
-                cur = Some(path.trim().to_string());
-                files.entry(path.trim().to_string()).or_default();
-            } else if let Some(path) = &cur {
-                let text = files.get_mut(path).unwrap();
-                text.push_str(line);
-                text.push('\n');
-            }
-        }
-        files
-    }
-
     fn profile_of(files: &HashMap<String, String>) -> Option<Profile> {
         profile_from_reader(&|p| files.get(p).cloned())
     }
@@ -530,11 +513,59 @@ mod tests {
         );
     }
 
-    /// A real system: eight cores with two threads each, one last-level cache for all of them,
-    /// one memory node (the files of a Zen 5 desktop chip as Linux shows them).
+    /// A single-node system with consecutive SMT sibling numbering (`0-1`, `2-3`, ...), one
+    /// shared last-level cache, and no per-node `node0/` directory.
+    fn single_node_system(
+        cores: u64,
+        l1_kib: u64,
+        l2_kib: u64,
+        l3_kib: u64,
+        avail_kib: u64,
+    ) -> HashMap<String, String> {
+        let threads = 2 * cores;
+        let all_list = format!("0-{}", threads - 1);
+        let mut f: HashMap<String, String> = HashMap::new();
+        f.insert("sys/devices/system/cpu/online".into(), format!("{all_list}\n"));
+        f.insert("sys/devices/system/cpu/possible".into(), format!("{all_list}\n"));
+        f.insert("sys/devices/system/node/online".into(), "0\n".into());
+        f.insert("proc/self/cgroup".into(), "0::/non-systemd\n".into());
+        f.insert("sys/fs/cgroup/memory.max".into(), "max\n".into());
+        f.insert("proc/self/status".into(), format!("Cpus_allowed_list:\t{all_list}\n"));
+        f.insert(
+            "proc/meminfo".into(),
+            format!("MemTotal: {} kB\nMemAvailable: {} kB\n", avail_kib + 524_288, avail_kib),
+        );
+        for c in 0..cores {
+            let pair = format!("{}-{}", 2 * c, 2 * c + 1);
+            let caches = [
+                ("1", "Data", format!("{l1_kib}K"), pair.clone()),
+                ("1", "Instruction", "32K".into(), pair.clone()),
+                ("2", "Unified", format!("{l2_kib}K"), pair.clone()),
+                ("3", "Unified", format!("{l3_kib}K"), all_list.clone()),
+            ];
+            for t in [2 * c, 2 * c + 1] {
+                let d = format!("sys/devices/system/cpu/cpu{t}/");
+                f.insert(format!("{d}topology/core_cpus_list"), format!("{pair}\n"));
+                f.insert(format!("{d}topology/thread_siblings_list"), format!("{pair}\n"));
+                f.insert(format!("{d}topology/physical_package_id"), "0\n".into());
+                f.insert(format!("{d}topology/core_id"), format!("{c}\n"));
+                for (i, (level, kind, size, shared)) in caches.iter().enumerate() {
+                    let cd = format!("{d}cache/index{i}/");
+                    f.insert(format!("{cd}level"), format!("{level}\n"));
+                    f.insert(format!("{cd}type"), format!("{kind}\n"));
+                    f.insert(format!("{cd}size"), format!("{size}\n"));
+                    f.insert(format!("{cd}shared_cpu_list"), format!("{shared}\n"));
+                }
+            }
+        }
+        f
+    }
+
+    /// A single-node system: eight cores with consecutive SMT siblings, one shared last-level
+    /// cache, and one unnamed memory node.
     #[test]
     fn a_real_eight_core_system_is_read_whole() {
-        let files = files_of(include_str!("testdata/sysfs_wsl3_zen5_8c16t.txt"));
+        let files = single_node_system(8, 48, 1024, 98_304, 47_537_204);
         let p = profile_of(&files).expect("profile");
         assert_eq!((p.cores, p.threads), (8, 16));
         assert_eq!(p.core_map.len(), 8);
@@ -654,7 +685,7 @@ mod tests {
         // node 1's share (half of host MemAvailable), NOT the entire machine's MemAvailable.
         assert_eq!(p.ram[0].size, 96 * 8_000_000 * 1024);
         // one node that the system does not name: nothing to ask for by number
-        let one = files_of(include_str!("testdata/sysfs_wsl3_zen5_8c16t.txt"));
+        let one = single_node_system(8, 48, 1024, 98_304, 47_537_204);
         assert_eq!(profile_of(&one).expect("profile").ram.len(), 1);
         assert!(nodes_of(&one).len() <= 1);
     }

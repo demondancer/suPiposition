@@ -52,10 +52,10 @@ Evaluated on an **AMD Ryzen 7 9850X3D** (8 cores / 16 threads, 96 MiB L3), 48 GB
 
 | Digits | suPiposition Wall (med / best) | y-cruncher Wall (med) | Wall Ratio | suPiposition Compute (med) | y-cruncher Compute (med) | Compute Ratio |
 |---:|---:|---:|---:|---:|---:|---:|
-| 10⁹ | **12.777 s** / **12.725 s** | 18.159 s | **1.421×** | **12.735 s** | 17.214 s | **1.352×** |
-| 5 × 10⁹ | **80.750 s** / **79.216 s** | 111.227 s | **1.377×** | **80.659 s** | 106.678 s | **1.323×** |
+| 10⁹ | **12.639 s** / **12.621 s** | 18.159 s | **1.437×** | **12.597 s** | 17.214 s | **1.367×** |
+| 5 × 10⁹ | **80.362 s** / **80.281 s** | 111.227 s | **1.384×** | **80.340 s** | 106.678 s | **1.328×** |
 
-Across `10⁶`–`5 × 10⁹` digits, start-to-end speedup reaches **≥ 1.37×** from `5 × 10⁸` upward (`1.04–1.29×` at `10⁷–2.5 × 10⁸`).
+Across `10⁶`–`5 × 10⁹` digits, start-to-end speedup reaches **≥ 1.38×** from `5 × 10⁸` upward (`1.04–1.29×` at `10⁷–2.5 × 10⁸`).
 
 ### Out of Core (rested NVMe drive, both programs verifying base conversion)
 
@@ -67,9 +67,9 @@ Across `10⁶`–`5 × 10⁹` digits, start-to-end speedup reaches **≥ 1.37×*
 | 10⁹ | 1 GiB | 20.303 s | 20.413 s | 32.982 s | **1.62× / 1.62×** |
 | 10⁹ | 2 GiB | 16.676 s | 17.334 s | 27.491 s | **1.65× / 1.59×** |
 | 10⁹ | 3 GiB | 15.280 s | 15.627 s | 24.567 s | **1.61× / 1.57×** |
-| 10¹⁰ | 48 GB host (31.94 GiB cap) | **192.737 s** best / **193.791 s** med | 202.768 s (`v4`) | 306.308 s (35 GiB) | **1.59×** (1.58× med) |
+| 10¹⁰ | 48 GB host (33.06 GiB cap) | **192.250 s** best / **196.606 s** med | 202.768 s (`v4`) | 306.308 s (35 GiB) | **1.59×** (1.56× med) |
 
-- **Memory discipline:** Every run above held `over_cap = 0 B` and `system = 0 B`. In memory, runs need ~4.9–5.3 GiB per 10⁹ digits. Out of core at `10¹⁰` digits, peak store residency is **20.11 GB** (vs. y-cruncher's 47.5 GiB disk footprint) with 184,989 live scrubs. Under Linux WSL 3 hard cgroup v2 `memory.max` limits with swap disabled, out-of-core runs pass from **64 MiB** (`10⁷` digits) to **2 GiB** (`10⁹` digits) with `oom_kill = 0`.
+- **Memory discipline:** Every run above held `over_cap = 0 B` and `system = 0 B`. In memory, runs need ~4.9–5.3 GiB per 10⁹ digits. Out of core at `10¹⁰` digits, peak store residency is **20.11 GB** (vs. y-cruncher's 47.5 GiB disk footprint) with 184,790 live scrubs. Under Linux WSL 3 hard cgroup v2 `memory.max` limits with swap disabled, out-of-core runs pass from **64 MiB** (`10⁷` digits) to **2 GiB** (`10⁹` digits) with `oom_kill = 0`.
 - **Scaling:** Strong scaling on 8c/16t at `10⁹` digits reaches **7.31×** on Windows (`101.5 s → 13.9 s`) and **7.35×** on Linux WSL 3 (`105.6 s → 14.4 s`). Linux cgroup `cpu.max` and Windows Job Object CPU-rate caps are honored automatically.
 - **Fault tolerance & restart:** 3-SSD parity recovery reconstructs a deleted 2 GiB stripe at `2.5 × 10⁸` digits with exact `Dec Hash`; 329 single/double-checkpoint resume runs, 30 random-kill runs, and 74 fault-injected runs all produced exact digits within planned memory.
 
@@ -80,7 +80,7 @@ cargo test             # contracts and overflow checks on
 cargo test --release   # the program as shipped
 ```
 
-The test suite comprises **174 tests on Windows** and **171 on Linux** across four gates (kernel & digit correctness, scale/memory/fault-ladder verification, crash-safe checkpoint/resume, and deterministic performance/scale-invariance accounting), plus 16 ignored timing/build-profile tests. All platforms build in `--release` with zero warnings.
+The test suite comprises **175 tests on Windows** and **171 on Linux** across four gates (kernel & digit correctness, scale/memory/fault-ladder verification, crash-safe checkpoint/resume, and deterministic performance/scale-invariance accounting), plus 16 ignored timing/build-profile tests. All platforms build in `--release` with zero warnings.
 
 Full architecture, math, error-correction model, and analytical server projections are documented in [DESIGN.md](DESIGN.md).
 

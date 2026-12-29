@@ -554,7 +554,7 @@ pub fn detect_host_profile(vram: Vec<DeviceEntry>, ssd: Vec<DeviceEntry>) -> Pro
                                 });
                             }
                         }
-                        RELATION_CACHE if body.len() >= 28 + std::mem::size_of::<GroupAffinity>() => {
+                        RELATION_CACHE if body.len() >= 32 + std::mem::size_of::<GroupAffinity>() => {
                             // CACHE_RELATIONSHIP: Level(1), Associativity(1), LineSize(2), CacheSize(4), Type(4), Reserved(18), GroupCount(2), GroupMasks...
                             let level = body[0];
                             let cache_size =
@@ -1123,14 +1123,8 @@ impl RegionMapper for WinRegionMapper {
             let min_aligned = min_bytes.max(lp_min).div_ceil(lp_min) * lp_min;
             let headroom = (large_pages_available_headroom_bytes() / lp_min) * lp_min;
             let fail_floor = LARGE_PAGES_FAIL_FLOOR.load(Ordering::Relaxed);
-            let mut want = ((max_bytes / lp_min) * lp_min).min(headroom);
-            if fail_floor != usize::MAX {
-                want = want.min(fail_floor.saturating_sub(lp_min));
-            }
-            for _ in 0..6 {
-                if want < min_aligned || want == 0 {
-                    break;
-                }
+            let want = ((max_bytes / lp_min) * lp_min).min(headroom);
+            if want >= min_aligned && want < fail_floor {
                 let p = VirtualAllocExNuma(
                     GetCurrentProcess(),
                     null_mut(),
@@ -1150,14 +1144,12 @@ impl RegionMapper for WinRegionMapper {
                     return Some((p, want, rep));
                 }
                 LARGE_PAGES_FAIL_FLOOR.fetch_min(want, Ordering::Relaxed);
-                let next = (((want / 4) * 3) / lp_min) * lp_min;
-                if next >= want {
-                    break;
-                }
-                want = next;
             }
-            None
         }
+        // When a single full-size large-page commit fails on fragmented RAM, assemble the
+        // contiguous range piece by piece to capture virtually all available 2 MiB frames down
+        // to `min_bytes` rather than stepping down by coarse quarters.
+        self.reserve_large_region_in_pieces(max_bytes, min_bytes, numa_node)
     }
 
     /// Windows takes large pages back only as it gave them, an allocation at a time: no part of
@@ -1174,14 +1166,15 @@ impl RegionMapper for WinRegionMapper {
         }
         let nnd = real_numa_node(numa_node);
         let lp_min = unsafe { probe_large_page_min(nnd)? };
-        let piece = lp_min.max((max_bytes / LARGE_REGION_MAX_PIECES).next_power_of_two());
-        let least = min_bytes.div_ceil(piece).max(1) * piece;
-        let fail_floor = LARGE_PAGES_FAIL_FLOOR.load(Ordering::Relaxed);
-        let want = max_bytes
+        let cap = max_bytes
             .min(large_pages_available_headroom_bytes())
-            .min(fail_floor.saturating_sub(1))
-            / piece
-            * piece;
+            .min(LARGE_PAGES_FAIL_FLOOR.load(Ordering::Relaxed).saturating_sub(1));
+        if cap < min_bytes.max(lp_min) {
+            return None;
+        }
+        let piece = lp_min.max((cap / LARGE_REGION_MAX_PIECES).next_power_of_two());
+        let least = min_bytes.div_ceil(piece).max(1) * piece;
+        let want = (cap / piece) * piece;
         if want < least {
             return None;
         }
@@ -1189,11 +1182,12 @@ impl RegionMapper for WinRegionMapper {
         // put there. Another thread may take some of them in between, and then new ones are
         // looked for.
         for _ in 0..3 {
+            let reserve_bytes = want.checked_add(piece)?;
             let range = unsafe {
                 VirtualAllocExNuma(
                     GetCurrentProcess(),
                     null_mut(),
-                    want + piece,
+                    reserve_bytes,
                     MEM_RESERVE,
                     PAGE_READWRITE,
                     nnd,
@@ -3195,6 +3189,57 @@ mod tests {
         // failure as an already-committed large page and returned `Ok`. It must return `Err(())`.
         let bogus = 0x1000usize as *mut u8;
         assert!(WIN_REGION_MAPPER.commit_range(bogus, 4096, 0).is_err());
+    }
+
+    #[test]
+    fn bounded_large_region_fast_path_and_piece_fallback() {
+        assert!(WIN_REGION_MAPPER.reserve_bounded_large_region(0, 0, 0).is_none());
+        assert!(
+            WIN_REGION_MAPPER
+                .reserve_bounded_large_region(4 * 1024 * 1024, 8 * 1024 * 1024, 0)
+                .is_none()
+        );
+
+        let Some(lp_min) = (unsafe { probe_large_page_min(real_numa_node(0)) }) else {
+            return;
+        };
+        let max_b = lp_min * 6;
+        let min_b = lp_min * 3;
+
+        // Fast path: single contiguous allocation (`piece_bytes == 0`).
+        let (p, len, rep) = WIN_REGION_MAPPER
+            .reserve_bounded_large_region(max_b, min_b, 0)
+            .expect("fast-path bounded large region");
+        assert_eq!(len, max_b);
+        assert!(rep.huge_pages_used && rep.backing_fixed && rep.pinned_used);
+        assert_eq!(rep.piece_bytes, 0);
+        unsafe { WIN_REGION_MAPPER.release_region(p, len) };
+        assert_eq!(LARGE_PAGES_LOCKED_BYTES.load(Ordering::Relaxed), 0);
+
+        // Fragmented fallback: when the full request is at or above `LARGE_PAGES_FAIL_FLOOR`,
+        // `reserve_bounded_large_region` falls through to piece-by-piece assembly and captures
+        // right up to `fail_floor - piece` instead of coarse quarter steps.
+        LARGE_PAGES_FAIL_FLOOR.store(lp_min * 5, Ordering::Relaxed);
+        let got = WIN_REGION_MAPPER.reserve_bounded_large_region(max_b, min_b, 0);
+        let (p2, len2, rep2) = match got {
+            Some(r) => r,
+            None => {
+                LARGE_PAGES_FAIL_FLOOR.store(usize::MAX, Ordering::Relaxed);
+                panic!("piece fallback should capture lp_min * 4 below fail_floor");
+            }
+        };
+        assert_eq!(len2, lp_min * 4);
+        assert!(rep2.huge_pages_used && rep2.backing_fixed && rep2.pinned_used);
+        assert_eq!(rep2.piece_bytes, lp_min);
+        assert!(is_in_large_page_region(p2, len2));
+        unsafe {
+            *p2 = 0xA5;
+            *p2.add(len2 - 1) = 0x5A;
+            assert_eq!((*p2, *p2.add(len2 - 1)), (0xA5, 0x5A));
+            WIN_REGION_MAPPER.release_pieces(p2, len2, rep2.piece_bytes);
+        }
+        assert_eq!(LARGE_PAGES_LOCKED_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(LARGE_PAGES_FAIL_FLOOR.load(Ordering::Relaxed), usize::MAX);
     }
 
     #[test]

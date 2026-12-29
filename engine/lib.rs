@@ -237,7 +237,7 @@ pub struct RunReport {
     pub calibration_reused: bool,
     pub telemetry_summary: String,
     pub event_reports: Vec<String>,
-    pub calib_sec: f64,
+    pub cal_sec: f64,
     pub series_sec: f64,
     pub finish_sec: f64,
     pub convert_sec: f64,
@@ -875,7 +875,7 @@ fn run_as_worker0(cfg: &EngineConfig<'_>) -> Result<RunReport, EngineError> {
             );
             // If any store member stopped answering during the startup probe, exclude it now!
             let _ = telemetry.take_rollback_device_gobacks();
-            let mut calib_excluded = false;
+            let mut cal_excluded = false;
             {
                 let dev_faults = telemetry.device_faults.lock().unwrap();
                 let mut rem_ssd_cnt = all_ssds
@@ -908,12 +908,12 @@ fn run_as_worker0(cfg: &EngineConfig<'_>) -> Result<RunReport, EngineError> {
                         };
                         if can_exclude {
                             excluded_devices.push(m.id().to_string());
-                            calib_excluded = true;
+                            cal_excluded = true;
                         }
                     }
                 }
             }
-            if calib_excluded {
+            if cal_excluded {
                 continue;
             }
             if rerank_shares(&mut shares, &c.core_ntt_bf_per_sec) {
@@ -929,7 +929,7 @@ fn run_as_worker0(cfg: &EngineConfig<'_>) -> Result<RunReport, EngineError> {
         cfg.kernels
             .sqr_base_rows_max
             .store(cal.sqr_base_rows_max, std::sync::atomic::Ordering::Relaxed);
-        let calib_sec = t_cal0.elapsed().as_secs_f64();
+        let cal_sec = t_cal0.elapsed().as_secs_f64();
         // The staging buffer of the probes was taken before the arenas exist, so it is not
         // theirs: it goes back to the system here.
         crate::store::clear_tls_stage_buf();
@@ -1580,7 +1580,7 @@ fn run_as_worker0(cfg: &EngineConfig<'_>) -> Result<RunReport, EngineError> {
                     calibration_reused: cal.reused_static,
                     telemetry_summary: final_tel,
                     event_reports: all_event_reports,
-                    calib_sec,
+                    cal_sec,
                     series_sec,
                     finish_sec,
                     convert_sec,

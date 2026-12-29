@@ -735,14 +735,14 @@ fn main() -> ExitCode {
         Ok(rep) => {
             let comp_sec = rep.series_sec + rep.finish_sec + rep.convert_sec;
             println!(
-                "Completed {} digits in {:.3} s (compute={:.3}s: series={:.3}s finish={:.3}s convert={:.3}s | calib={:.3}s) | Dec Hash = {} | digits_in_doubt = {}",
+                "Completed {} digits in {:.3} s (compute={:.3}s: series={:.3}s finish={:.3}s convert={:.3}s | cal={:.3}s) | Dec Hash = {} | digits_in_doubt = {}",
                 rep.plan.digits,
                 rep.wall_sec,
                 comp_sec,
                 rep.series_sec,
                 rep.finish_sec,
                 rep.convert_sec,
-                rep.calib_sec,
+                rep.cal_sec,
                 rep.dec_hash_w0,
                 rep.digits_in_doubt
             );
